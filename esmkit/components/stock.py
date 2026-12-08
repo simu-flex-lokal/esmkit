@@ -203,8 +203,13 @@ def _storage(name, params, buses, inputs, n_steps, step_size_h):
     ``fixed_losses_absolute`` (kW), ``charge_efficiency`` and
     ``discharge_efficiency``, ``soc_min`` / ``soc_max`` (fractions of the
     capacity), ``charge_power_limit`` / ``discharge_power_limit`` (kW),
-    ``balanced``, ``initial_soc``, ``wacc`` and either ``capacity`` (kWh) or
-    the capex keys that turn the size into a solph ``Investment``.
+    ``charge_price`` (EUR/kWh charged, free by default), ``balanced``,
+    ``initial_soc``, ``wacc`` and either ``capacity`` (kWh) or the capex keys
+    that turn the size into a solph ``Investment``.
+
+    A ``charge_price`` above what shifting can earn keeps the storage out of
+    any arbitrage: it is then only used where the system is infeasible
+    without it.
     """
     bus_in = registry.bus(buses, params, "bus_in", name)
     bus_out = registry.bus(buses, params, "bus_out", name)
@@ -212,6 +217,9 @@ def _storage(name, params, buses, inputs, n_steps, step_size_h):
     nominal = registry.capacity(params, n_steps * step_size_h, wacc)
     losses = registry.profile(
         params, "fixed_losses_absolute", inputs, n_steps, name, default=0.0
+    )
+    charge_price = registry.profile(
+        params, "charge_price", inputs, n_steps, name, default=0.0
     )
 
     kwargs = dict(
@@ -224,7 +232,8 @@ def _storage(name, params, buses, inputs, n_steps, step_size_h):
         balanced=params.pop("balanced", True),
         inputs={
             bus_in: solph.Flow(
-                nominal_capacity=params.pop("charge_power_limit", None)
+                nominal_capacity=params.pop("charge_power_limit", None),
+                variable_costs=charge_price,
             )
         },
         outputs={

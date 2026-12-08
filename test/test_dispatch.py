@@ -89,6 +89,27 @@ def test_thermal_storage_standby_loss():
     )
 
 
+def test_charge_price_keeps_a_storage_out_of_arbitrage():
+    def charged(charge_price):
+        spec = SystemSpec()
+        spec.add_bus("heat", carrier="heat")
+        spec.add_component("supply", "source", bus="heat", price="@price")
+        spec.add_component("demand", "demand", bus="heat", profile=1.0)
+        spec.add_component(
+            "buffer", "thermal_storage", bus_in="heat", bus_out="heat",
+            capacity=20.0, charge_efficiency=1.0, discharge_efficiency=1.0,
+            charge_price=charge_price,
+        )
+        index = hours()
+        es, nodes = build_system(spec, {"price": two_price_profile(index)}, index)
+        model, _ = solve(es)
+        return node_results(model, nodes)["buffer"]["in_heat"].sum()
+
+    assert charged(0.0) > 1.0
+    # shifting earns 0.35 EUR/kWh here, less than charging costs
+    assert charged(0.40) == pytest.approx(0.0, abs=1e-6)
+
+
 def test_pv_self_consumption_beats_export():
     index = hours()
     yield_profile = np.clip(np.sin((index.hour - 6) / 12 * np.pi), 0, None)
