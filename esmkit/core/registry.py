@@ -1,117 +1,153 @@
-"""Registry of component factories plus the helpers a factory uses to read its
-parameters.
+"""The registry of component factories, and the view through which a factory reads its parameters.
 
-Every helper here (``bus``, ``profile``, ``capacity``, ``investment``) *pops*
-the keys it reads out of ``params``, so whatever a factory has not consumed is
-what is left in ``params`` afterwards - components can hand that remainder
-straight to a constructor as ``**params``.
+The registry is the kit's one piece of module-level state: the `factory` decorators fill it when their module is
+imported, and afterwards it is only read. That is what lets a spec name a component type registered by a third
+party, without a change to the kit.
 """
 
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
 from oemof import solph
 
+from .errors import ComponentError, SpecError
 from .investment import annuity_factor
+from .profiles import Profile, Series, resolve_profile
+
+#: The parameters that give a component a fixed size or let the optimisation size it.
+CAPACITY_PARAMETERS = (
+    "capacity",
+    "capex_per_unit",
+    "lifetime",
+    "opex_fix_share",
+    "min_capacity",
+    "max_capacity",
+    "wacc",
+)
+HOURS_PER_YEAR = 8760.0
 
 
-COMPONENT_FACTORIES = {}
+@dataclass(frozen=True)
+class BuildContext:
+    """What every component is built against: the buses, the input series and the time grid."""
+
+    buses: Mapping[str, solph.Bus]
+    inputs: Mapping[str, Any]
+    n_steps: int
+    step_size_h: float
+
+    @property
+    def hours(self) -> float:
+        """Length of the modelled horizon, h."""
+        return self.n_steps * self.step_size_h
 
 
-def factory(name):
-    """Register the decorated function as the builder for component type ``name``.
+@dataclass(frozen=True)
+class ComponentParams:
+    """One component's parameters as its factory reads them, with the context it is built in."""
 
-    The builder is called as ``func(name, params, buses, inputs, n_steps,
-    step_size_h)`` and must return a *list* of solph nodes (a component may
-    expand into several, as ``grid`` does).
+    name: str
+    given: Mapping[str, Any]
+    context: BuildContext
 
-    Args:
-        name: the component ``type`` used in a spec. Must not already be taken.
+    def get(self, key: str, default: Any = None) -> Any:
+        """The parameter `key`, or `default` where it is absent or None."""
+        value = self.given.get(key)
+        return default if value is None else value
+
+    def bus(self, key: str) -> solph.Bus:
+        """The bus the parameter `key` names."""
+        label = self.given.get(key)
+        if label is None:
+            raise SpecError(f"Component '{self.name}' needs a '{key}'")
+        if label not in self.context.buses:
+            raise SpecError(f"Component '{self.name}' refers to unknown bus '{label}'")
+        return self.context.buses[label]
+
+    def optional_bus(self, key: str) -> solph.Bus | None:
+        """The bus the parameter `key` names, or None where it is absent."""
+        return None if self.given.get(key) is None else self.bus(key)
+
+    def profile(self, key: str, default: Profile | None = None) -> Profile | None:
+        """The parameter `key` as a scalar or as one value per step, or `default` where it is absent."""
+        value = self.get(key, default)
+        if value is None:
+            return None
+        return resolve_profile(value, self.context.inputs, self.context.n_steps, f"{self.name}.{key}")
+
+    def series(self, key: str) -> Series | None:
+        """As `profile`, with a scalar repeated over every step."""
+        value = self.profile(key)
+        if value is None:
+            return None
+        return np.full(self.context.n_steps, value) if np.isscalar(value) else np.asarray(value, dtype=float)
+
+    def capacity(self) -> solph.Investment | float | None:
+        """A solph Investment where `capex_per_unit` is given, else the fixed `capacity`; None is unlimited."""
+        capex = self.get("capex_per_unit")
+        if capex is None:
+            return self.get("capacity")
+        if self.get("capacity") is not None:
+            raise SpecError(f"Component '{self.name}' has both a fixed 'capacity' and 'capex_per_unit'")
+        lifetime = self.get("lifetime")
+        if lifetime is None:
+            raise SpecError(f"Component '{self.name}' has 'capex_per_unit' but no 'lifetime'")
+        # Annualised costs are scaled to the modelled horizon, or a short run would pay a full year of capex
+        # against a fraction of the yield.
+        annual_share = annuity_factor(lifetime, self.get("wacc", 0.0)) + self.get("opex_fix_share", 0.0)
+        return solph.Investment(
+            ep_costs=capex * annual_share * self.context.hours / HOURS_PER_YEAR,
+            minimum=self.get("min_capacity", 0.0),
+            maximum=self.get("max_capacity"),
+        )
+
+
+type Builder = Callable[[ComponentParams], list[Any]]
+
+
+@dataclass(frozen=True)
+class Factory:
+    """A registered component type: the function that builds its nodes, and the parameters it accepts."""
+
+    build: Builder
+    parameters: frozenset[str]
+
+
+COMPONENT_FACTORIES: dict[str, Factory] = {}
+
+
+def factory(name: str, parameters: Iterable[str]) -> Callable[[Builder], Builder]:
+    """Register the decorated function as the builder of component type `name`, which accepts `parameters`.
+
+    The builder takes the component's `ComponentParams` and returns a list of solph nodes; a component may expand
+    into several, as `grid` does.
     """
-    def register(func):
+
+    def register(build: Builder) -> Builder:
         if name in COMPONENT_FACTORIES:
-            raise ValueError("Duplicate component factory '{}'".format(name))
-        COMPONENT_FACTORIES[name] = func
-        return func
+            raise ComponentError(f"Duplicate component factory '{name}'")
+        COMPONENT_FACTORIES[name] = Factory(build, frozenset(parameters))
+        return build
 
     return register
 
 
-def build_component(ctype, name, params, buses, inputs, n_steps, step_size_h):
-    """Call the registered factory for ``ctype`` and return the nodes it creates.
-
-    Args:
-        ctype: registered component type.
-        name: component name; becomes the label of the node(s).
-        params: the component's parameters, minus ``type``. Mutated - the
-            factory pops what it consumes.
-        buses: mapping of bus name to the ``solph.Bus`` already created.
-        inputs: mapping of input key to time series, for ``"@key"`` references.
-        n_steps: number of time steps every profile must have.
-        step_size_h: length of one time step in hours.
-
-    Returns:
-        The list of solph nodes returned by the factory.
-    """
+def component_problems(name: str, ctype: str, parameters: Iterable[str]) -> list[str]:
+    """What keeps component `name` of type `ctype` from being built: an unknown type or unknown parameters."""
     if ctype not in COMPONENT_FACTORIES:
-        raise ValueError(
-            "Unknown component type '{}' for '{}'. Available: {}".format(
-                ctype, name, sorted(COMPONENT_FACTORIES)
-            )
-        )
-    return COMPONENT_FACTORIES[ctype](
-        name, params, buses, inputs, n_steps, step_size_h
-    )
+        available = ", ".join(sorted(COMPONENT_FACTORIES))
+        return [f"component '{name}' has unknown type '{ctype}' (available: {available})"]
+    unknown = sorted(set(parameters) - COMPONENT_FACTORIES[ctype].parameters)
+    if unknown:
+        return [f"component '{name}' of type '{ctype}' has unknown parameters: {', '.join(unknown)}"]
+    return []
 
 
-def bus(buses, params, key, name):
-    """Pop a required bus reference from ``params`` and return the bus object."""
-    if key not in params:
-        raise ValueError("Component '{}' needs a '{}'".format(name, key))
-    label = params.pop(key)
-    if label not in buses:
-        raise ValueError(
-            "Component '{}' refers to unknown bus '{}'".format(name, label)
-        )
-    return buses[label]
-
-
-def profile(params, key, inputs, n_steps, name, default=None):
-    """Pop a parameter from ``params`` and resolve it into a scalar or a series."""
-    # Imported here rather than at module level: spec imports registry.
-    from .spec import resolve_profile
-
-    value = params.pop(key, default)
-    if value is None:
-        return None
-    return resolve_profile(value, inputs, n_steps, "{}.{}".format(name, key))
-
-
-def investment(params, hours, wacc):
-    """Build a ``solph.Investment`` from the capex keys, or None if there is none.
-
-    Args:
-        params: component parameters; ``capex_per_unit``, ``lifetime``,
-            ``opex_fix_share``, ``min_capacity`` and ``max_capacity`` are popped.
-        hours: length of the modelled horizon in hours.
-        wacc: weighted average cost of capital used for the annuity.
-    """
-    capex = params.pop("capex_per_unit", None)
-    if capex is None:
-        return None
-    lifetime = params.pop("lifetime")
-    opex_fix_share = params.pop("opex_fix_share", 0.0)
-    # Annualised costs must be scaled to the modelled horizon, otherwise a
-    # short run would pay a full year of capex against a fraction of the yield.
-    year_fraction = hours / 8760.0
-    ep_costs = capex * (annuity_factor(lifetime, wacc) + opex_fix_share) * year_fraction
-    return solph.Investment(
-        ep_costs=ep_costs,
-        minimum=params.pop("min_capacity", 0.0),
-        maximum=params.pop("max_capacity", None),
-    )
-
-
-def capacity(params, hours, wacc):
-    """Return an ``Investment`` if capex was given, else the fixed ``capacity``."""
-    option = investment(params, hours, wacc)
-    if option is not None:
-        return option
-    return params.pop("capacity", None)
+def build_component(ctype: str, params: ComponentParams) -> list[Any]:
+    """The solph nodes the factory of `ctype` builds from `params`."""
+    problems = component_problems(params.name, ctype, params.given)
+    if problems:
+        raise SpecError("; ".join(problems))
+    return COMPONENT_FACTORIES[ctype].build(params)

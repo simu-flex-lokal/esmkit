@@ -1,621 +1,476 @@
-"""The 5R1C reduced-order thermal zone: one custom solph node plus the
-pyomo block that carries its energy balances.
+"""The 5R1C reduced-order thermal zone: a custom solph node, the pyomo block of its balances, and its comfort band.
 
-The envelope is wired as Schuetz et al. 2017 writes it: window transmission
-is driven by ``T_s`` (Eq. 21) and ventilation by ``T_air`` (Eq. 22). Until
-2026-09-09 both hung off ``T_m`` instead, which understates their driving
-temperature difference - ``T_m`` is the coldest indoor node while heating -
-and so understated the heat demand by about 5 % on the reference building.
-That was carried for parity with the pre-migration tsib implementation and
-is now removed; ``docs/model-deviations.md`` records what remains.
+The node balances follow Schuetz et al. 2017 (Optimal design of energy conversion units and envelopes for
+residential building retrofits using a comprehensive MILP model, Applied Energy 185, Eqs. 20-22): the opaque
+elements and the door hang off the mass node T_m (Eq. 20), window transmission off the surface node T_s (Eq. 21)
+and ventilation off the air node T_air (Eq. 22). The comfort band bounds T_air as in Kotzur 2018 (dissertation,
+Sec. 3.2.2, Eqs. 3.1-3.2). The deviations that remain, and the window-mean setpoint as an extension, are recorded in
+docs/model-deviations.md.
 
-``gain_air`` is optional and off by default. Passing it puts a separate
-convective gain on the air node, phi_ia of Schuetz Eq. (14); omitted, the
-air node reuses ``gain_surface`` and the surface gain is still spent at two
-nodes. That one is a deviation still standing, because phi_int does not
-reach the zone as a series of its own.
-
-``comfort_setpoint`` and ``comfort_window`` are optional as well and go
-together. Given, the air temperature must meet the setpoint on average over
-each window, on top of the band. Without them the band floor is the only
-requirement, so every shift of heat has to go above the floor and raises the
-mean temperature. That costs heat. Around a setpoint the zone can also go
-below it and make up for it later in the same window, at no extra heat over
-a cyclic horizon. Neither paper has this; ``docs/model-deviations.md`` records
-it as an extension.
+The comfort band is set by parameters, as a constant band or a setpoint, with the floor released outside the
+heating period (`HeatingLimit`); a caller with a control of its own passes both bounds as series instead.
 """
 
 import warnings
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, fields
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import pyomo.environ as po
 from oemof.solph import Flow
 
-from ..core import registry
 from ..core.base import EsmBlock, EsmComponent
-from ..core.registry import factory
+from ..core.errors import SpecError
+from ..core.profiles import Series
+from ..core.registry import ComponentParams, factory
+
+ENVELOPE_ELEMENTS = ("Walls", "Roof", "Floor", "Windows", "Ventilation")
+#: The opaque elements, lumped into the mass-to-environment conductance H_tr,em of Schuetz Eqs. (8)-(9). Only these
+#: hang off the mass node; windows sit on the surface node and ventilation on the air node.
+MASS_ELEMENTS = ("Walls", "Roof", "Floor")
+SERIES_PARAMETERS = ("T_e", "gain_mass", "gain_surface", "comfort_lb", "comfort_ub")
+OPTIONAL_SERIES = ("gain_air", "comfort_setpoint", "comfort_window")
+#: The floor of a step outside the heating period: none.
+NO_FLOOR_C = -np.inf
+#: How far a setpoint may lie outside the band before it counts as outside, K.
+SETPOINT_TOLERANCE_K = 1e-9
+#: Max-load slack up to this counts as none, kW.
+VIOLATION_TOLERANCE_KW = 1e-9
 
 
-ENVELOPE_ELEMENTS = ["Walls", "Roof", "Floor", "Windows", "Ventilation"]
+@dataclass(frozen=True)
+class HeatingLimit:
+    """The heating limit temperature (Heizgrenztemperatur, degC) and the running-mean window over T_e (h).
+
+    German practice heats while the outdoor temperature runs below about 15 degC in a refurbished and up to 17 degC
+    in an unrefurbished dwelling; a daily mean keeps the heating period from flickering on and off within a day.
+    """
+
+    limit_c: float = 17.0
+    window_h: float = 24.0
 
 
-# The opaque elements, lumped into the equivalent mass-to-environment
-# conductance H_tr,em of Schuetz Eqs. (8)-(9). Only these may hang off the
-# mass node; windows sit on the surface node and ventilation on the air
-# node, which is the whole point of this variant.
-MASS_ELEMENTS = ["Walls", "Roof", "Floor"]
+def heating_period(T_e: npt.ArrayLike, limit: HeatingLimit, step_size_h: float) -> npt.NDArray[np.bool_]:
+    """Steps inside the heating period: the centred running mean of T_e (degC) over the window is below the limit."""
+    steps = limit.window_h / step_size_h
+    if steps < 1 or not float(steps).is_integer():
+        raise SpecError(f"heating_window_h {limit.window_h} is no whole number of steps of {step_size_h} h")
+    running = pd.Series(np.asarray(T_e, dtype=float)).rolling(int(steps), min_periods=1, center=True).mean()
+    return (running < limit.limit_c).to_numpy()
 
 
-SERIES_PARAMETERS = ["T_e", "gain_mass", "gain_surface", "comfort_lb", "comfort_ub"]
+def released_floor(comfort_lb: npt.ArrayLike, heating: npt.NDArray[np.bool_]) -> Series:
+    """The comfort floor (degC) inside the heating period, and no floor outside it.
 
-#: Series that may be omitted. ``gain_air`` is the convective share of the
-#: internal gains, phi_ia in Schuetz Eq. (14); without it the air node falls
-#: back to ``gain_surface`` and keeps deviation 3. ``comfort_setpoint`` and
-#: ``comfort_window`` add the window-mean requirement on the air temperature.
-OPTIONAL_SERIES = ["gain_air", "comfort_setpoint", "comfort_window"]
+    Released steps drop the floor only. Nothing then obliges the zone to heat, and heat costs money, so cost
+    minimisation switches the heating off, as a real system does outside its heating period.
+    """
+    return np.where(heating, np.asarray(comfort_lb, dtype=float), NO_FLOOR_C)
+
+
+@dataclass(frozen=True)
+class ZoneParameters:
+    """The scalars of a zone.
+
+    H_ms, H_is and H_door (kW/K) and C_m (kWh/K) as in DIN EN ISO 13790; H holds the conductance (kW/K) of each of
+    ENVELOPE_ELEMENTS. max_load is the heating and cooling power the supply can deliver (kW). can_cool False fixes
+    the cooling at zero, which is what an uncooled dwelling is; pair it with comfort_ub_penalty (EUR/Kh), which
+    makes the ceiling soft, or a summer with any solar gain is infeasible. max_load_violation_penalty (EUR/kW)
+    prices the slack above max_load. initial_T_m (degC) pins the first mass temperature instead of closing the
+    horizon cyclically. design_capacity (kW) is the capacity the results report, max_load where omitted.
+    """
+
+    H_ms: float
+    H_is: float
+    H_door: float
+    C_m: float
+    H: Mapping[str, float]
+    max_load: float
+    can_cool: bool = True
+    comfort_ub_penalty: float | None = None
+    max_load_violation_penalty: float = 100.0
+    initial_T_m: float | None = None
+    design_capacity: float | None = None
+
+    def __post_init__(self) -> None:
+        missing = [element for element in ENVELOPE_ELEMENTS if element not in self.H]
+        unknown = sorted(set(self.H) - set(ENVELOPE_ELEMENTS))
+        if missing or unknown:
+            raise SpecError(f"H must hold exactly {', '.join(ENVELOPE_ELEMENTS)}; missing {missing}, unknown {unknown}")
+
+    @property
+    def reported_capacity(self) -> float:
+        """The capacity the results report, kW."""
+        return self.max_load if self.design_capacity is None else self.design_capacity
+
+
+@dataclass(frozen=True, eq=False)
+class ZoneSeries:
+    """The series of a zone, one value per step, coerced to float arrays.
+
+    T_e is the ambient temperature (degC); gain_mass and gain_surface are the solar and internal gains onto the mass
+    and the surface node (kW); comfort_lb and comfort_ub bound the air temperature (degC), a non-finite floor is
+    none. gain_air (kW) is the convective gain on the air node, phi_ia of Schuetz Eq. (14); without it the air node
+    reuses gain_surface (docs/model-deviations.md, item 1). comfort_setpoint (degC) and comfort_window (ids) go
+    together: steps that share a window id must meet the setpoint on average, whether or not they are contiguous,
+    so the caller decides which hours may compensate each other. NaN in either marks a step that does not count;
+    where it counts, the setpoint lies inside the band.
+    """
+
+    T_e: Series
+    gain_mass: Series
+    gain_surface: Series
+    comfort_lb: Series
+    comfort_ub: Series
+    gain_air: Series | None = None
+    comfort_setpoint: Series | None = None
+    comfort_window: Series | None = None
+
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is not None:
+                object.__setattr__(self, field.name, _as_array(value, field.name))
+        problems = [*self._length_problems(), *self._setpoint_problems()]
+        if problems:
+            raise SpecError("; ".join(problems))
+
+    def given(self) -> dict[str, Series]:
+        """The series that were given, by name."""
+        return {field.name: value for field in fields(self) if (value := getattr(self, field.name)) is not None}
+
+    def comfort_windows(self) -> list[list[int]]:
+        """The counted steps per window id, in ascending order of the id; empty without a setpoint."""
+        if self.comfort_setpoint is None or self.comfort_window is None:
+            return []
+        steps = np.flatnonzero(self._counted())
+        ids = self.comfort_window[steps]
+        return [steps[ids == window].tolist() for window in np.unique(ids)]
+
+    def _counted(self) -> npt.NDArray[np.bool_]:
+        assert self.comfort_setpoint is not None and self.comfort_window is not None
+        return np.isfinite(self.comfort_setpoint) & np.isfinite(self.comfort_window)
+
+    def _length_problems(self) -> list[str]:
+        lengths = {name: len(values) for name, values in self.given().items()}
+        if len(set(lengths.values())) > 1:
+            return ["time series of differing lengths: " + ", ".join(f"{k}={v}" for k, v in lengths.items())]
+        return []
+
+    def _setpoint_problems(self) -> list[str]:
+        if (self.comfort_setpoint is None) != (self.comfort_window is None):
+            return [
+                "comfort_setpoint and comfort_window go together: the setpoint says what to meet, "
+                "the window ids over which steps"
+            ]
+        if self.comfort_setpoint is None or self._length_problems():
+            return []
+        outside = self._counted() & (
+            (self.comfort_setpoint < self.comfort_lb - SETPOINT_TOLERANCE_K)
+            | (self.comfort_setpoint > self.comfort_ub + SETPOINT_TOLERANCE_K)
+        )
+        if not outside.any():
+            return []
+        first = int(np.flatnonzero(outside)[0])
+        return [
+            f"comfort_setpoint outside [comfort_lb, comfort_ub] at {int(outside.sum())} steps, first at step {first} "
+            f"({self.comfort_setpoint[first]} not in [{self.comfort_lb[first]}, {self.comfort_ub[first]}])"
+        ]
+
+
+def _as_array(value: npt.ArrayLike, name: str) -> Series:
+    values = np.asarray(value.to_numpy() if isinstance(value, pd.Series | pd.DataFrame) else value, dtype=float)
+    values = values.ravel()
+    if len(values) == 0:
+        raise SpecError(f"{name} must be a non-empty sequence")
+    return values
 
 
 class ThermalZone5R1C(EsmComponent):
-    """A 5R1C reduced-order thermal zone as formulated by Schuetz et al. 2017.
+    """A 5R1C reduced-order thermal zone: three free temperatures and one capacitance, inside one LP.
 
-    The formulation follows Schuetz et al. 2017 ("Optimal design of energy
-    conversion units and envelopes for residential building retrofits using
-    a comprehensive MILP model", Applied Energy 185, Eqs. 20-22) with the
-    comfort band of Kotzur 2018 (dissertation, Sec. 3.2.2, Eqs. 3.1-3.2).
-    Windows sit on the surface node and ventilation on the air node, as
-    those equations specify. The deviations that remain are listed in
-    docs/model-deviations.md.
-
-    Three temperatures are free variables over the whole horizon: ``T_m``
-    (the thermal mass, the one node carrying a capacitance ``C_m``), ``T_s``
-    (the inner surface) and ``T_air`` (the indoor air). ``H_ms`` couples
-    mass to surface, ``H_is`` surface to air, ``H_door`` and the per-element
-    conductances in ``H`` (Walls, Roof, Floor, Windows, Ventilation) couple
-    the zone to the outside.
-
-    The zone has no port mechanism: its heat supply is read straight off
-    ``m.flow[heat_bus, zone, t]``, the edge solph itself creates for the
-    input flow, so the zone is wired like any other node in the system.
-
-    Because the temperatures may float anywhere inside the comfort band,
-    the thermal mass is a dispatchable flexibility resource inside the same
-    LP as the storage, the PV and the prices: the model may pre-heat into
-    cheap hours and coast through expensive ones.
-
-    With ``comfort_setpoint`` and ``comfort_window`` the band is no longer
-    the whole requirement. Steps that share a window id must reach the
-    setpoint on average, so the zone may also run below the setpoint and
-    catch up later in the same window. Only the air temperature up to
-    ``comfort_ub`` counts towards that mean: heat above the band, which the
-    penalty prices, cannot pay for hours below the setpoint.
+    T_m (the thermal mass, carrying C_m), T_s (the inner surface) and T_air (the indoor air) are free over the
+    horizon. H_ms couples mass and surface, H_is surface and air, H_door and the conductances in H couple the zone
+    to the outside. Its heat supply is the edge solph creates for the input flow from `heat_bus`, so the zone is
+    wired like any other node. Because the temperatures may float anywhere inside the comfort band, the thermal
+    mass is a dispatchable flexibility in the same LP as storage, PV and prices: the zone may pre-heat into cheap
+    hours and coast through expensive ones. Without `cool_bus`, cooling is an internal variable that costs nothing
+    (docs/model-deviations.md, item 3).
     """
 
     def __init__(
-        self,
-        label,
-        heat_bus,
-        H_ms,
-        H_is,
-        H_door,
-        C_m,
-        H,
-        T_e,
-        gain_mass,
-        gain_surface,
-        comfort_lb,
-        comfort_ub,
-        max_load,
-        cool_bus=None,
-        gain_air=None,
-        can_cool=True,
-        comfort_ub_penalty=None,
-        max_load_violation_penalty=100.0,
-        initial_T_m=None,
-        design_capacity=None,
-        comfort_setpoint=None,
-        comfort_window=None,
-    ):
-        """Build the zone and check that all its time series agree in length.
-
-        Args:
-            label: node label, unique within the energy system.
-            heat_bus: bus the zone draws its heating from.
-            H_ms: mass-to-surface conductance, kW/K.
-            H_is: surface-to-air conductance, kW/K.
-            H_door: door transmission conductance, kW/K.
-            C_m: heat capacity of the thermal mass, kWh/K.
-            H: per-element envelope conductances in kW/K, with one entry
-                for each of Walls, Roof, Floor, Windows and Ventilation.
-            T_e: ambient air temperature per time step, degC.
-            gain_mass: solar and internal gains onto the mass node, kW.
-            gain_surface: solar and internal gains onto the surface node, kW.
-            comfort_lb: lower bound of the indoor air temperature, degC.
-            comfort_ub: upper bound of the indoor air temperature, degC.
-            max_load: heating and cooling power the supply can deliver, kW.
-            can_cool: whether the zone may reject heat at all. False fixes
-                the cooling to zero, which is what an uncooled dwelling
-                actually is; pair it with ``comfort_ub_penalty``, or a
-                summer with any solar gain becomes infeasible.
-            comfort_ub_penalty: price of exceeding ``comfort_ub``, EUR per
-                Kelvin-hour. Given, the ceiling becomes soft: the zone may
-                drift above the band and pays for it. Left at None the
-                ceiling stays hard, which is the historical behaviour the
-                golden fixtures were captured under.
-            cool_bus: optional bus supplying cooling. Without one, cooling
-                is an internal variable that costs nothing.
-            gain_air: optional convective gain on the air node, kW - phi_ia
-                of Schuetz Eq. (14), usually 0.5 * the internal gains. Given,
-                it replaces ``gain_surface`` there and removes deviation 3;
-                omitted, the air node keeps ``gain_surface`` and the surface
-                gain is still spent at two nodes.
-            max_load_violation_penalty: price of the slack, EUR per kW.
-            initial_T_m: mass temperature at the first step, degC. Given, it
-                replaces the cyclic closure of the mass balance.
-            design_capacity: capacity reported in the results, kW. Defaults
-                to ``max_load``.
-            comfort_setpoint: air temperature to meet on average, degC per
-                time step. NaN marks a step that does not count, for
-                example outside the heating period. Where it counts it must
-                lie inside ``[comfort_lb, comfort_ub]``. Requires
-                ``comfort_window``.
-            comfort_window: window id per time step. Steps with the same id
-                are averaged together, whether or not they are contiguous,
-                so the caller decides which hours may compensate each other:
-                one id per day, separate ids for night and day, or only the
-                hours someone is awake. NaN marks a step that does not
-                count. Requires ``comfort_setpoint``.
-        """
-        inputs = {heat_bus: Flow()}
-        if cool_bus is not None:
-            inputs[cool_bus] = Flow()
+        self, label: str, heat_bus: Any, parameters: ZoneParameters, series: ZoneSeries, cool_bus: Any = None
+    ) -> None:
+        if cool_bus is not None and not parameters.can_cool:
+            raise SpecError(f"Zone '{label}' has a cool_bus but can_cool=False: a zone either rejects heat or not")
+        inputs = {heat_bus: Flow()} if cool_bus is None else {heat_bus: Flow(), cool_bus: Flow()}
         super().__init__(label=label, inputs=inputs)
-
         self.heat_bus = heat_bus
         self.cool_bus = cool_bus
-        self.can_cool = bool(can_cool)
-        self.comfort_ub_penalty = (
-            None if comfort_ub_penalty is None else float(comfort_ub_penalty)
-        )
-        if cool_bus is not None and not self.can_cool:
-            raise ValueError(
-                "Zone '{}' has a cool_bus but can_cool=False - a zone either "
-                "rejects heat or it does not".format(label)
-            )
+        self.parameters = parameters
+        self.series = series
+        self.n_steps = len(series.T_e)
+        self.comfort_windows = series.comfort_windows()
 
-        self.H_ms = float(H_ms)
-        self.H_is = float(H_is)
-        self.H_door = float(H_door)
-        self.C_m = float(C_m)
-        self.H = {element: float(H[element]) for element in ENVELOPE_ELEMENTS}
-
-        self.max_load = float(max_load)
-        self.max_load_violation_penalty = float(max_load_violation_penalty)
-        self.initial_T_m = initial_T_m
-        self.design_capacity = (
-            float(design_capacity) if design_capacity is not None else self.max_load
-        )
-
-        if (comfort_setpoint is None) != (comfort_window is None):
-            raise ValueError(
-                "Zone '{}' needs comfort_setpoint and comfort_window together: "
-                "the setpoint says what to meet, the window over which "
-                "hours".format(label)
-            )
-
-        series = {
-            "T_e": T_e,
-            "gain_mass": gain_mass,
-            "gain_surface": gain_surface,
-            "comfort_lb": comfort_lb,
-            "comfort_ub": comfort_ub,
-            "gain_air": gain_air,
-            "comfort_setpoint": comfort_setpoint,
-            "comfort_window": comfort_window,
-        }
-        lengths = set()
-        for key in SERIES_PARAMETERS:
-            values = _as_array(series[key], "{} of zone '{}'".format(key, label))
-            setattr(self, key, values)
-            lengths.add(len(values))
-        # An omitted optional series stays None, and the balance below reads
-        # that as "reuse gain_surface" rather than "no gain at all".
-        for key in OPTIONAL_SERIES:
-            if series[key] is None:
-                setattr(self, key, None)
-                continue
-            values = _as_array(series[key], "{} of zone '{}'".format(key, label))
-            setattr(self, key, values)
-            lengths.add(len(values))
-        if len(lengths) > 1:
-            raise ValueError(
-                "Zone '{}' got time series of differing lengths: {}".format(
-                    label,
-                    ", ".join(
-                        "{}={}".format(k, len(getattr(self, k)))
-                        for k in SERIES_PARAMETERS + OPTIONAL_SERIES
-                        if getattr(self, k) is not None
-                    ),
-                )
-            )
-        self.n_steps = lengths.pop()
-        self.comfort_windows = self._comfort_windows()
-
-    def _comfort_windows(self):
-        """Group the counted steps by window id.
-
-        Returns:
-            A list with one list of step indices per window, in ascending
-            order of the id. Empty without a setpoint.
-        """
-        if self.comfort_setpoint is None:
-            return []
-        counted = np.isfinite(self.comfort_setpoint) & np.isfinite(self.comfort_window)
-        tol = 1e-9
-        outside = counted & (
-            (self.comfort_setpoint < self.comfort_lb - tol)
-            | (self.comfort_setpoint > self.comfort_ub + tol)
-        )
-        if outside.any():
-            first = int(np.flatnonzero(outside)[0])
-            raise ValueError(
-                "Zone '{}' has a comfort_setpoint outside [comfort_lb, "
-                "comfort_ub] at {} steps, first at step {} ({} not in "
-                "[{}, {}])".format(
-                    self.label,
-                    int(outside.sum()),
-                    first,
-                    self.comfort_setpoint[first],
-                    self.comfort_lb[first],
-                    self.comfort_ub[first],
-                )
-            )
-        steps = np.flatnonzero(counted)
-        ids = self.comfort_window[steps]
-        return [steps[ids == wid].tolist() for wid in np.unique(ids)]
-
-    def constraint_group(self):
-        """Return the block class that constrains this zone."""
+    def constraint_group(self) -> type:
+        """The block class that constrains this zone."""
         return ThermalZone5R1CBlock
 
-    def results(self, model, index=None):
-        """Read the solved zone out of the model.
+    def results(self, model: Any, index: pd.Index | None = None) -> dict[str, Any]:
+        """The solved zone, with a UserWarning where the supply had to exceed max_load.
 
-        Warns with a ``UserWarning`` if the max-load slack came out
-        non-zero, since the supply then had to be oversized to stay
-        feasible.
-
-        Args:
-            model: the solved solph model.
-            index: time index for the returned frame.
-
-        Returns:
-            A dict with ``"timeseries"`` (heating and cooling load in kW
-            plus the four temperatures in degC), ``"static"`` (the reported
-            capacity and the zero cost entries, so the zone lines up with
-            the other components) and ``"max_load_violation"`` (kW by which
-            ``max_load`` had to be exceeded, 0 when it held).
+        Returns "timeseries" (heating and cooling load in kW, the temperatures in degC, the comfort violation in K),
+        "static" (the reported capacity and zero cost entries, so the zone lines up with the other components),
+        "max_load_violation" (kW above max_load, 0 where it held) and "comfort_violation_Kh" (Kelvin-hours above the
+        band, the unit EN 15251 and DIN 4108-2 state summer comfort in).
         """
         block = model.ThermalZone5R1CBlock
         steps = list(model.TIMESTEPS)
-
         violation = po.value(block.max_load_violation[self])
-        if violation is not None and violation > 1e-9:
-            warnings.warn(
-                "Maximal heat load exceeded by " + str(round(violation, 3)) + " kW",
-                UserWarning,
-            )
-
-        heat = np.array(
-            [po.value(model.flow[self.heat_bus, self, t]) for t in steps]
+        if violation is not None and violation > VIOLATION_TOLERANCE_KW:
+            warnings.warn(f"Maximal heat load exceeded by {round(violation, 3)} kW", UserWarning, stacklevel=2)
+        timeseries = pd.DataFrame(
+            {
+                "Heating Load": [po.value(block.heat_flow(self, t)) for t in steps],
+                "Cooling Load": [po.value(block.cool_flow(self, t)) for t in steps],
+                "T_air": [po.value(block.T_air[self, t]) for t in steps],
+                "T_s": [po.value(block.T_s[self, t]) for t in steps],
+                "T_m": [po.value(block.T_m[self, t]) for t in steps],
+                "T_e": self.series.T_e,
+                "Comfort Violation": [po.value(block.comfort_violation[self, t]) for t in steps],
+            },
+            index=index,
         )
-        if self.cool_bus is None:
-            cool = np.array([po.value(block.Q_cool_internal[self, t]) for t in steps])
-        else:
-            cool = np.array(
-                [po.value(model.flow[self.cool_bus, self, t]) for t in steps]
-            )
-
-        timeseries = pd.DataFrame(index=index)
-        timeseries["Heating Load"] = heat
-        timeseries["Cooling Load"] = cool
-        timeseries["T_air"] = [po.value(block.T_air[self, t]) for t in steps]
-        timeseries["T_s"] = [po.value(block.T_s[self, t]) for t in steps]
-        timeseries["T_m"] = [po.value(block.T_m[self, t]) for t in steps]
-        timeseries["T_e"] = self.T_e
-        timeseries["Comfort Violation"] = [
-            po.value(block.comfort_violation[self, t]) for t in steps
-        ]
-        if self.comfort_setpoint is not None:
-            timeseries["Comfort Setpoint"] = self.comfort_setpoint
-
-        static = {
-            "Capacity": self.design_capacity,
-            "FixCost": 0,
-            "CAPEX": 0,
-            "OPEX fix": 0.0,
-            "VarCost": 0.0,
-            "OPEX": 0.0,
-            "OPEX var": 0.0,
-        }
-
+        if self.series.comfort_setpoint is not None:
+            timeseries["Comfort Setpoint"] = self.series.comfort_setpoint
+        static = {"Capacity": self.parameters.reported_capacity, "FixCost": 0, "CAPEX": 0}
+        static |= {"OPEX fix": 0.0, "VarCost": 0.0, "OPEX": 0.0, "OPEX var": 0.0}
         return {
             "timeseries": timeseries,
             "static": static,
             "max_load_violation": violation,
-            # Kelvin-hours above the band over the whole horizon; the unit
-            # EN 15251 and DIN 4108-2 state summer comfort in.
-            "comfort_violation_Kh": float(
-                (timeseries["Comfort Violation"] * model.timeincrement[0]).sum()
-            ),
+            "comfort_violation_Kh": float((timeseries["Comfort Violation"] * model.timeincrement[0]).sum()),
         }
-
-
-def _as_array(value, name):
-    """Coerce a time series parameter into a 1-D float array."""
-    if value is None:
-        raise ValueError("{} is required".format(name))
-    if isinstance(value, (pd.Series, pd.DataFrame)):
-        value = value.values
-    values = np.asarray(value, dtype=float).ravel()
-    if values.ndim != 1 or len(values) == 0:
-        raise ValueError("{} must be a non-empty sequence".format(name))
-    return values
 
 
 class ThermalZone5R1CBlock(EsmBlock):
     """The variables and energy balances of every zone in the model."""
 
-    def _create(self, group=None):
-        """Add the three node balances, the comfort band and the load limits."""
+    def _create(self, group: Iterable[ThermalZone5R1C] | None = None) -> None:
+        """Add the three node balances, the comfort band and mean, and the load limits."""
         if group is None:
             return
-        m = self.parent_block()
-        n_steps = len(m.TIMESTEPS)
-        for zone in group:
-            if zone.n_steps != n_steps:
-                raise ValueError(
-                    "The model time index ({} steps) does not match the time "
-                    "series of zone '{}' ({} steps)".format(
-                        n_steps, zone.label, zone.n_steps
-                    )
-                )
+        zones = list(group)
+        model = self.parent_block()
+        mismatched = [zone.label for zone in zones if zone.n_steps != len(model.TIMESTEPS)]
+        if mismatched:
+            raise SpecError(f"The model has {len(model.TIMESTEPS)} steps, the series of zones {mismatched} do not")
+        self.ZONES = po.Set(initialize=zones, ordered=True)
+        self._add_variables(model)
+        self._add_node_balances(model)
+        self._add_comfort(model)
+        self._add_load_limits(model)
 
-        self.ZONES = po.Set(initialize=list(group), ordered=True)
+    def heat_flow(self, zone: ThermalZone5R1C, t: int) -> Any:
+        """The heat supplied to `zone` in step t, kW."""
+        return self.parent_block().flow[zone.heat_bus, zone, t]
 
-        self.T_air = po.Var(self.ZONES, m.TIMESTEPS, within=po.Reals)
-        self.T_s = po.Var(self.ZONES, m.TIMESTEPS, within=po.Reals)
-        self.T_m = po.Var(self.ZONES, m.TIMESTEPS, within=po.Reals)
+    def cool_flow(self, zone: ThermalZone5R1C, t: int) -> Any:
+        """The heat removed from `zone` in step t, kW: from its cool bus, else the internal cooling."""
+        if zone.cool_bus is None:
+            return self.Q_cool_internal[zone, t]
+        return self.parent_block().flow[zone.cool_bus, zone, t]
 
-        # Cooling with no bus behind it: free and unpriced, which is what
-        # relieves summer overheating at zero cost when no cool_bus is
-        # attached. See docs/model-deviations.md.
-        self.Q_cool_internal = po.Var(
-            self.ZONES, m.TIMESTEPS, within=po.NonNegativeReals
-        )
-
-        # A zone that cannot cool has the variable pinned to zero rather
-        # than the constraint dropped, so every expression below still
-        # reads the same whether or not the zone rejects heat.
+    def _add_variables(self, model: Any) -> None:
+        self.T_air = po.Var(self.ZONES, model.TIMESTEPS, within=po.Reals)
+        self.T_s = po.Var(self.ZONES, model.TIMESTEPS, within=po.Reals)
+        self.T_m = po.Var(self.ZONES, model.TIMESTEPS, within=po.Reals)
+        # Cooling with no bus behind it: free and unpriced (docs/model-deviations.md, item 3). Fixed at zero where
+        # the zone cannot cool, so every expression reads the same whether or not the zone rejects heat.
+        self.Q_cool_internal = po.Var(self.ZONES, model.TIMESTEPS, within=po.NonNegativeReals)
+        # The part of T_air above comfort_ub, priced per Kelvin-hour; fixed at zero without a penalty, which keeps
+        # the ceiling hard.
+        self.comfort_violation = po.Var(self.ZONES, model.TIMESTEPS, within=po.NonNegativeReals)
         for zone in self.ZONES:
-            if not getattr(zone, "can_cool", True):
-                for t in m.TIMESTEPS:
+            for t in model.TIMESTEPS:
+                if not zone.parameters.can_cool:
                     self.Q_cool_internal[zone, t].fix(0.0)
-
-        # Slack above comfort_ub, priced per Kelvin-hour. Zero-fixed where
-        # no penalty was given, which leaves the ceiling hard.
-        self.comfort_violation = po.Var(
-            self.ZONES, m.TIMESTEPS, within=po.NonNegativeReals
-        )
-        for zone in self.ZONES:
-            if getattr(zone, "comfort_ub_penalty", None) is None:
-                for t in m.TIMESTEPS:
+                if zone.parameters.comfort_ub_penalty is None:
                     self.comfort_violation[zone, t].fix(0.0)
-
-        # One scalar slack per zone, priced in _objective_expression: an
-        # undersized heat supply then yields a feasible model that reports
-        # the breach, instead of an infeasible one nobody can debug.
+        # One slack per zone, priced in the objective: an undersized supply then gives a feasible model that reports
+        # the breach instead of an infeasible one.
         self.max_load_violation = po.Var(self.ZONES, within=po.NonNegativeReals)
 
-        def Q_heat(zone, t):
-            return m.flow[zone.heat_bus, zone, t]
+    def _add_mass_balance(self, model: Any) -> None:
+        last = len(model.TIMESTEPS) - 1
 
-        def Q_cool(zone, t):
-            if zone.cool_bus is None:
-                return self.Q_cool_internal[zone, t]
-            return m.flow[zone.cool_bus, zone, t]
-
-        self._Q_heat = Q_heat
-        self._Q_cool = Q_cool
-
-        # Only the opaque elements are referenced to the mass temperature.
-        # Windows and ventilation are referenced to their own nodes below;
-        # passing anything but a MASS_ELEMENT here would reintroduce
-        # deviations 1 and 2, so the call is guarded.
-        def envelope_flow(zone, element, t):
-            if element not in MASS_ELEMENTS:
-                raise ValueError(
-                    "'{}' does not belong on the mass node in the Schuetz "
-                    "formulation; use the surface or air balance".format(element)
-                )
-            return zone.H[element] * (self.T_m[zone, t] - zone.T_e[t])
-
-        # Mass node, Eq. (20) of Schuetz et al. 2017.
-        def mass_node_balance(zone, t, t_next):
-            T_e = zone.T_e[t]
+        def mass_balance(zone: ThermalZone5R1C, t: int, t_next: int) -> Any:
+            """Mass node, Schuetz Eq. (20): the losses of the opaque elements and the door against the storage."""
+            p, T_e = zone.parameters, zone.series.T_e[t]
+            losses = sum(p.H[element] for element in MASS_ELEMENTS) + p.H_door
             return (
-                zone.H_ms * (self.T_m[zone, t] - self.T_s[zone, t])
-                + sum(envelope_flow(zone, e, t) for e in MASS_ELEMENTS)
-                + zone.H_door * (self.T_m[zone, t] - T_e)
-                == zone.gain_mass[t]
-                - zone.C_m
-                * (self.T_m[zone, t_next] - self.T_m[zone, t])
-                / m.timeincrement[t]
+                p.H_ms * (self.T_m[zone, t] - self.T_s[zone, t]) + losses * (self.T_m[zone, t] - T_e)
+                == zone.series.gain_mass[t]
+                - p.C_m * (self.T_m[zone, t_next] - self.T_m[zone, t]) / model.timeincrement[t]
             )
 
-        last = n_steps - 1
-
-        # The last step balances against step 0, so T_m closes cyclically
-        # over the horizon; with an initial_T_m the first step is pinned
-        # instead and the wrap-around constraint is dropped.
-        def mass_rule(b, zone, t):
+        def mass_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            # The last step balances against step 0, so T_m closes cyclically; initial_T_m pins step 0 instead.
             if t < last:
-                return mass_node_balance(zone, t, t + 1)
-            if zone.initial_T_m is None:
-                return mass_node_balance(zone, last, 0)
+                return mass_balance(zone, t, t + 1)
+            if zone.parameters.initial_T_m is None:
+                return mass_balance(zone, last, 0)
             return po.Constraint.Skip
 
-        self.mass_node_balance = po.Constraint(self.ZONES, m.TIMESTEPS, rule=mass_rule)
-
-        self.mass_node_initial = po.Constraint(
-            self.ZONES,
-            rule=lambda b, zone: (
-                po.Constraint.Skip
-                if zone.initial_T_m is None
-                else self.T_m[zone, 0] == zone.initial_T_m
-            ),
-        )
-
-        # Surface node, Eq. (21) of Schuetz et al. 2017:
-        # window transmission is H_tr,w * (theta_s - theta_e), driven by the
-        # surface temperature, so it responds to a warming room at once
-        # instead of being damped by the thermal mass.
-        self.surface_node_balance = po.Constraint(
-            self.ZONES,
-            m.TIMESTEPS,
-            rule=lambda b, zone, t: (
-                zone.H_ms * (self.T_s[zone, t] - self.T_m[zone, t])
-                + zone.H_is * (self.T_s[zone, t] - self.T_air[zone, t])
-                + zone.H["Windows"] * (self.T_s[zone, t] - zone.T_e[t])
-                == zone.gain_surface[t]
-            ),
-        )
-
-        # phi_ia of Schuetz Eq. (14) where it was supplied, otherwise the
-        # phi_st, i.e. the surface gain spent at two nodes.
-        def air_gain(zone, t):
-            if zone.gain_air is None:
-                return zone.gain_surface[t]
-            return zone.gain_air[t]
-
-        # Air node, Eq. (22) of Schuetz et al. 2017: the node where the
-        # heating and cooling flows enter the zone.
-        # ventilation is H_ve * (theta_air - theta_e). This is the change
-        # that matters most for flexibility - it reopens the direct path
-        # from the injection point to ambient, so part of any pre-heating
-        # leaves the zone immediately instead of all of it reaching C_m.
-        self.air_node_balance = po.Constraint(
-            self.ZONES,
-            m.TIMESTEPS,
-            rule=lambda b, zone, t: (
-                zone.H["Ventilation"] * (self.T_air[zone, t] - zone.T_e[t])
-                + zone.H_is * (self.T_air[zone, t] - self.T_s[zone, t])
-                == air_gain(zone, t) - Q_cool(zone, t) + Q_heat(zone, t)
-            ),
-        )
-
-        # Comfort band on the air temperature, Kotzur 2018 Eqs. (3.1)-(3.2).
-        # Together with C_m this is what makes the zone dispatchable.
-        self.comfort_ub = po.Constraint(
-            self.ZONES,
-            m.TIMESTEPS,
-            rule=lambda b, zone, t: self.T_air[zone, t]
-            <= zone.comfort_ub[t] + self.comfort_violation[zone, t],
-        )
-        self.comfort_lb = po.Constraint(
-            self.ZONES,
-            m.TIMESTEPS,
-            rule=lambda b, zone, t: self.T_air[zone, t] >= zone.comfort_lb[t],
-        )
-
-        # Window mean of the air temperature, weighted by step length so it
-        # stays a mean over time. comfort_violation is the part above
-        # comfort_ub; subtracting it caps the credit at the ceiling.
-        n_windows = max([len(zone.comfort_windows) for zone in self.ZONES] + [0])
-
-        def comfort_mean_rule(b, zone, w):
-            if w >= len(zone.comfort_windows):
+        def initial_rule(_block: Any, zone: ThermalZone5R1C) -> Any:
+            if zone.parameters.initial_T_m is None:
                 return po.Constraint.Skip
-            steps = zone.comfort_windows[w]
+            return self.T_m[zone, 0] == zone.parameters.initial_T_m
+
+        self.mass_node_balance = po.Constraint(self.ZONES, model.TIMESTEPS, rule=mass_rule)
+        self.mass_node_initial = po.Constraint(self.ZONES, rule=initial_rule)
+
+    def _add_node_balances(self, model: Any) -> None:
+        self._add_mass_balance(model)
+
+        def surface_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            # Surface node, Schuetz Eq. (21): window transmission driven by T_s.
+            p = zone.parameters
+            return (
+                p.H_ms * (self.T_s[zone, t] - self.T_m[zone, t])
+                + p.H_is * (self.T_s[zone, t] - self.T_air[zone, t])
+                + p.H["Windows"] * (self.T_s[zone, t] - zone.series.T_e[t])
+                == zone.series.gain_surface[t]
+            )
+
+        def air_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            # Air node, Schuetz Eq. (22), where heating and cooling enter: ventilation driven by T_air.
+            p = zone.parameters
+            gain = zone.series.gain_surface if zone.series.gain_air is None else zone.series.gain_air
+            return p.H["Ventilation"] * (self.T_air[zone, t] - zone.series.T_e[t]) + p.H_is * (
+                self.T_air[zone, t] - self.T_s[zone, t]
+            ) == gain[t] - self.cool_flow(zone, t) + self.heat_flow(zone, t)
+
+        self.surface_node_balance = po.Constraint(self.ZONES, model.TIMESTEPS, rule=surface_rule)
+        self.air_node_balance = po.Constraint(self.ZONES, model.TIMESTEPS, rule=air_rule)
+
+    def _add_comfort(self, model: Any) -> None:
+        def upper_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            return self.T_air[zone, t] <= zone.series.comfort_ub[t] + self.comfort_violation[zone, t]
+
+        def lower_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            if not np.isfinite(zone.series.comfort_lb[t]):
+                return po.Constraint.Skip
+            return self.T_air[zone, t] >= zone.series.comfort_lb[t]
+
+        def mean_rule(_block: Any, zone: ThermalZone5R1C, window: int) -> Any:
+            # The window mean of T_air, weighted by step length so it stays a mean over time. Subtracting the
+            # violation caps the credit at comfort_ub: heat above the band cannot pay for hours below the setpoint.
+            if window >= len(zone.comfort_windows):
+                return po.Constraint.Skip
+            steps = zone.comfort_windows[window]
+            setpoint = zone.series.comfort_setpoint
+            assert setpoint is not None
             return sum(
-                m.timeincrement[t]
-                * (self.T_air[zone, t] - self.comfort_violation[zone, t])
-                for t in steps
-            ) >= sum(m.timeincrement[t] * zone.comfort_setpoint[t] for t in steps)
+                model.timeincrement[t] * (self.T_air[zone, t] - self.comfort_violation[zone, t]) for t in steps
+            ) >= sum(model.timeincrement[t] * setpoint[t] for t in steps)
 
-        self.comfort_mean = po.Constraint(
-            self.ZONES, range(n_windows), rule=comfort_mean_rule
-        )
+        # The comfort band on the air temperature, Kotzur 2018 Eqs. (3.1)-(3.2).
+        self.comfort_ub = po.Constraint(self.ZONES, model.TIMESTEPS, rule=upper_rule)
+        self.comfort_lb = po.Constraint(self.ZONES, model.TIMESTEPS, rule=lower_rule)
+        windows = max(len(zone.comfort_windows) for zone in self.ZONES)
+        self.comfort_mean = po.Constraint(self.ZONES, range(windows), rule=mean_rule)
 
-        # Heating and cooling share the one slack, so the reported violation
-        # is the largest single breach rather than a sum of both.
-        self.max_heating_load = po.Constraint(
-            self.ZONES,
-            m.TIMESTEPS,
-            rule=lambda b, zone, t: Q_heat(zone, t) - self.max_load_violation[zone]
-            <= zone.max_load,
-        )
-        self.max_cooling_load = po.Constraint(
-            self.ZONES,
-            m.TIMESTEPS,
-            rule=lambda b, zone, t: Q_cool(zone, t) - self.max_load_violation[zone]
-            <= zone.max_load,
-        )
+    def _add_load_limits(self, model: Any) -> None:
+        # Heating and cooling share the one slack, so the reported violation is the largest single breach.
+        def heating_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            return self.heat_flow(zone, t) - self.max_load_violation[zone] <= zone.parameters.max_load
 
-    def _objective_expression(self):
-        """Price the max-load slack.
+        def cooling_rule(_block: Any, zone: ThermalZone5R1C, t: int) -> Any:
+            return self.cool_flow(zone, t) - self.max_load_violation[zone] <= zone.parameters.max_load
 
-        solph discovers this method by name on every constraint group and
-        adds what it returns to the objective.
-        """
+        self.max_heating_load = po.Constraint(self.ZONES, model.TIMESTEPS, rule=heating_rule)
+        self.max_cooling_load = po.Constraint(self.ZONES, model.TIMESTEPS, rule=cooling_rule)
+
+    def _objective_expression(self) -> Any:
+        """The price of the max-load slack and of the comfort violation; solph adds it to the objective."""
         model = self.parent_block()
         expression = sum(
-            self.max_load_violation[zone] * zone.max_load_violation_penalty
-            for zone in self.ZONES
+            self.max_load_violation[zone] * zone.parameters.max_load_violation_penalty for zone in self.ZONES
         )
-        # Kelvin-hours, so the penalty is independent of the step length.
         for zone in self.ZONES:
-            penalty = getattr(zone, "comfort_ub_penalty", None)
-            if penalty is None:
-                continue
-            expression += sum(
-                self.comfort_violation[zone, t] * penalty * model.timeincrement[t]
-                for t in model.TIMESTEPS
-            )
+            penalty = zone.parameters.comfort_ub_penalty
+            if penalty is not None:
+                # Per Kelvin-hour, so the penalty does not depend on the step length.
+                expression += sum(
+                    self.comfort_violation[zone, t] * penalty * model.timeincrement[t] for t in model.TIMESTEPS
+                )
         return expression
 
 
-@factory("zone5r1c")
-def _zone5r1c(name, params, buses, inputs, n_steps, step_size_h):
-    """Thermal zone: the custom ``ThermalZone5R1C`` node.
+ZONE_SCALARS = tuple(field.name for field in fields(ZoneParameters))
+REQUIRED_SCALARS = ("H_ms", "H_is", "H_door", "C_m", "H", "max_load")
+ZONE_PARAMETERS = (
+    "heat_bus",
+    "cool_bus",
+    *SERIES_PARAMETERS,
+    *OPTIONAL_SERIES,
+    "heating_limit_c",
+    "heating_window_h",
+    *ZONE_SCALARS,
+)
 
-    Consumes ``heat_bus``, the optional ``cool_bus`` and the time series
-    ``T_e``, ``gain_mass``, ``gain_surface``, ``comfort_lb`` and
-    ``comfort_ub``, plus the optional ``gain_air``, ``comfort_setpoint`` and
-    ``comfort_window``; whatever is left in
-    ``params`` (``H_ms``, ``H_is``, ``H_door``, ``C_m``, ``H``,
-    ``max_load``, ...) goes to the constructor.
+
+def comfort_bounds(params: ComponentParams, T_e: Series) -> tuple[Series, Series]:
+    """The zone's floor and ceiling per step (degC), with the floor released outside the heating period.
+
+    `heating_limit_c` (degC) and `heating_window_h` (h, 24 by default) set the heating period. They apply to a band
+    set by parameters; a caller's series is used unchanged.
     """
-    heat_bus = registry.bus(buses, params, "heat_bus", name)
-    cool_bus = None
-    if params.get("cool_bus") is not None:
-        cool_bus = registry.bus(buses, params, "cool_bus", name)
-    else:
-        # Drop the explicit None, or **params would pass cool_bus twice.
-        params.pop("cool_bus", None)
+    lower, upper = _required_series(params, "comfort_lb"), _required_series(params, "comfort_ub")
+    limit_c = params.get("heating_limit_c")
+    if limit_c is None:
+        if params.get("heating_window_h") is not None:
+            raise SpecError(f"Zone '{params.name}' has a heating_window_h but no heating_limit_c")
+        return lower, upper
+    if not isinstance(params.profile("comfort_lb"), float):
+        raise SpecError(f"Zone '{params.name}' has a heating_limit_c, which applies to a scalar comfort_lb only")
+    limit = HeatingLimit(limit_c, params.get("heating_window_h", HeatingLimit.window_h))
+    return released_floor(lower, heating_period(T_e, limit, params.context.step_size_h)), upper
 
-    series = {
-        key: registry.profile(params, key, inputs, n_steps, name)
-        for key in SERIES_PARAMETERS
-    }
-    for key in OPTIONAL_SERIES:
-        if params.get(key) is not None:
-            series[key] = registry.profile(params, key, inputs, n_steps, name)
-        else:
-            # Drop the explicit None, or **params would pass it twice.
-            params.pop(key, None)
-    return [
-        ThermalZone5R1C(
-            name, heat_bus=heat_bus, cool_bus=cool_bus, **series, **params
-        )
-    ]
+
+def _required_series(params: ComponentParams, key: str) -> Series:
+    values = params.series(key)
+    if values is None:
+        raise SpecError(f"Zone '{params.name}' needs {key}")
+    return values
+
+
+def _missing(params: ComponentParams) -> list[str]:
+    return [key for key in ("heat_bus", *SERIES_PARAMETERS, *REQUIRED_SCALARS) if params.get(key) is None]
+
+
+@factory("zone5r1c", ZONE_PARAMETERS)
+def _zone5r1c(params: ComponentParams) -> list[Any]:
+    """Thermal zone: the custom ThermalZone5R1C node, with its comfort band from parameters or series."""
+    missing = _missing(params)
+    if missing:
+        raise SpecError(f"Zone '{params.name}' needs {', '.join(missing)}")
+    T_e = _required_series(params, "T_e")
+    lower, upper = comfort_bounds(params, T_e)
+    series = ZoneSeries(
+        T_e=T_e,
+        gain_mass=_required_series(params, "gain_mass"),
+        gain_surface=_required_series(params, "gain_surface"),
+        comfort_lb=lower,
+        comfort_ub=upper,
+        **{key: params.series(key) for key in OPTIONAL_SERIES},
+    )
+    scalars = {key: params.given[key] for key in ZONE_SCALARS if params.get(key) is not None}
+    zone = ThermalZone5R1C(
+        params.name, params.bus("heat_bus"), ZoneParameters(**scalars), series, params.optional_bus("cool_bus")
+    )
+    return [zone]

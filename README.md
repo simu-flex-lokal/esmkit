@@ -56,8 +56,9 @@ cost:          9.97 EUR
 
 ## Built-in components
 
-Parameters without a default are required. Any parameter may be given as a `"@key"` reference
-if it varies over time.
+Parameters without a default are required, and a parameter a component does not know is refused
+(`SpecError`), so a misspelt key cannot go unnoticed. Any numeric parameter may be given as a
+`"@key"` reference if it varies over time.
 
 | type | parameters |
 | --- | --- |
@@ -68,8 +69,19 @@ if it varies over time.
 | `pv` | `bus`, `specific_yield` (per unit of capacity), `curtailable` = `True`, plus capacity or investment keys |
 | `heat_pump` | `bus_in`, `bus_out`, `cop` (steps with `cop <= 0` are unavailable), plus capacity or investment keys |
 | `battery` | `bus_in`, `bus_out`, `self_discharge_per_h` = `0.0`, `fixed_losses_absolute` = `0.0`, `charge_efficiency` = `0.95`, `discharge_efficiency` = `0.95`, `soc_min` = `0.0`, `soc_max` = `1.0`, `charge_power_limit` / `discharge_power_limit` = unlimited, `charge_price` = `0.0` (EUR/kWh charged), `balanced` = `True`, `initial_soc` = none (setting it makes the storage unbalanced), plus capacity or investment keys |
-| `thermal_storage` | as `battery`, plus `standby_loss_kW` = `0.0` (fills `fixed_losses_absolute`) |
-| `zone5r1c` | `heat_bus`, `cool_bus` = none (cooling is then fictitious and free), series `T_e`, `gain_mass`, `gain_surface`, `comfort_lb`, `comfort_ub`, scalars `H_ms`, `H_is`, `H_door`, `C_m`, `H` (a dict over `Walls`, `Roof`, `Floor`, `Windows`, `Ventilation`), `max_load`, `max_load_violation_penalty` = `100.0`, `initial_T_m` = none (the state is then cyclic), `design_capacity` = `max_load`, `can_cool` = `True`, `comfort_ub_penalty` = none (the ceiling is then hard), series `gain_air` = none (the air node then reuses `gain_surface`), series `comfort_setpoint` and `comfort_window` = none, given together (the air temperature must then meet the setpoint on average over each window id; NaN steps do not count) |
+| `thermal_storage` | as `battery`, plus `standby_loss_kW` = `0.0` (another name for `fixed_losses_absolute`; give one of the two) |
+| `zone5r1c` | `heat_bus`, `cool_bus` = none (cooling is then fictitious and free), series `T_e`, `gain_mass`, `gain_surface`, `comfort_lb` and `comfort_ub` (each a scalar or a series), `heating_limit_c` = none and `heating_window_h` = `24` (see below), scalars `H_ms`, `H_is`, `H_door`, `C_m`, `H` (a dict over `Walls`, `Roof`, `Floor`, `Windows`, `Ventilation`), `max_load`, `max_load_violation_penalty` = `100.0`, `initial_T_m` = none (the state is then cyclic), `design_capacity` = `max_load`, `can_cool` = `True`, `comfort_ub_penalty` = none (the ceiling is then hard), series `gain_air` = none (the air node then reuses `gain_surface`), series `comfort_setpoint` and `comfort_window` = none, given together (the air temperature must then meet the setpoint on average over each window id; NaN steps do not count) |
+
+## The comfort band of the zone
+
+`comfort_lb` and `comfort_ub` bound the indoor air temperature. Given as scalars they set a constant
+band, or a setpoint where both are equal. `heating_limit_c` then releases the floor wherever the
+centred running mean of `T_e` over `heating_window_h` hours reaches the heating limit temperature
+(Heizgrenztemperatur): outside the heating period the zone is not obliged to heat, and cost
+minimisation switches the heating off. A caller with a control of its own, for example
+presence-dependent bounds, passes both bounds as series instead; they are used unchanged, and
+`heating_limit_c` is refused with them. `heating_period` and `released_floor` are the same rule as
+functions, for a caller who builds its own series.
 
 ## Input references
 
@@ -93,12 +105,18 @@ modelled horizon, so a one-week run is not charged a full year of capex. See
 Register a factory from anywhere — the library never needs to be touched:
 
 ```python
-from esmkit import bus, capacity, factory
+from esmkit import factory
 
-@factory("chp")
-def _chp(name, params, buses, inputs, n_steps, step_size_h):
+
+@factory("chp", ("bus_fuel", "bus_elec", "capacity", "electrical_efficiency"))
+def _chp(params):
+    fuel, elec = params.bus("bus_fuel"), params.bus("bus_elec")
     ...  # return a list of solph nodes
 ```
+
+A factory names the parameters it accepts and reads them through `ComponentParams`: `bus`,
+`profile` (scalar or series, `"@key"` resolved), `series` (a scalar repeated over every step),
+`get` and `capacity` (a fixed size or a solph `Investment`).
 
 `examples/district_chp.py` is a complete worked example. If your component carries its own pyomo
 constraints, derive the block from `esmkit.EsmBlock` (or set `CONSTRAINT_GROUP = True` on it) —
@@ -111,8 +129,18 @@ constrains nothing. `build_system` raises rather than let that happen.
 `scip`, `cbc`, `highs` in that order — commercial solvers first, HiGHS last as the free fallback.
 Install one with the `[highs]` or `[gurobi]` extra, or bring your own (`apt install coinor-cbc`).
 HiGHS is driven through `pyomo.contrib.appsi` and retries with progressively more conservative
-settings if a run does not terminate optimally. `glpk` is explicitly refused: it is a MILP solver,
-but it fails on badly conditioned models such as the 5R1C zone. See `esmkit/core/solverutils.py`.
+settings if a run does not terminate optimally. Every solver's termination condition is checked:
+`solve` returns the model and a `SolveReport` (solver, termination condition, options), and raises
+`SolveError`, a `RuntimeError`, when a run ends without an optimal solution. `glpk` is explicitly
+refused: it is a MILP solver, but it fails on badly conditioned models such as the 5R1C zone. See
+`esmkit/core/solverutils.py`.
+
+## Errors
+
+Every error esmkit raises derives from `EsmkitError`: `SpecError` (also a `ValueError`) for a spec,
+a parameter or an input series that cannot be built, `SolveError` for a solve without an optimal
+solution, `ComponentError` for a component type defined wrongly, `ResultsError` for a series the
+results do not hold. Validation collects every problem before it raises.
 
 ## Reading the results
 
@@ -122,8 +150,8 @@ that into the series people actually ask for, both pure pandas:
 ```python
 from esmkit import bus_flows, net_grid_exchange
 
-flows = bus_flows(results, "elec")     # signed frame, positive = into the bus
-net = net_grid_exchange(results)       # one series [kW], import positive
+flows = bus_flows(results, "elec")  # signed frame, positive = into the bus
+net = net_grid_exchange(results)  # one series [kW], import positive
 ```
 
 `net_grid_exchange` is the series a grid powerflow computation consumes per building.
@@ -157,10 +185,16 @@ with plotting.use_style():
 
 ## Development
 
+The gate, run before every commit:
+
 ```bash
 uv sync --group dev --extra highs
-SOLVER=highs uv run pytest
+uv run ruff check && uv run ruff format --check && uv run mypy esmkit && SOLVER=highs uv run pytest
 ```
+
+The tests check the zone against hand-computed references: the steady state of its network and its
+energy balance over a cyclic horizon. `docs/data/` holds the inputs of a TABULA reference building,
+captured from tsib, which the zone notebooks use.
 
 ## License
 

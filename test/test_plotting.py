@@ -20,7 +20,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import pytest  # noqa: E402
 
-from esmkit import SystemSpec, bus_flows, net_grid_exchange  # noqa: E402
+from esmkit import ResultsError, SystemSpec, bus_flows, net_grid_exchange  # noqa: E402
 from esmkit.plotting import (  # noqa: E402
     plot_dispatch,
     plot_grid_exchange,
@@ -40,27 +40,30 @@ def series(values):
 @pytest.fixture
 def results():
     """A building with PV, a battery, a heat pump and a zone, by hand."""
-    hours = INDEX.hour.values
+    hours = INDEX.hour.to_numpy()
     sun = np.clip(np.sin((hours - 6) / 12 * np.pi), 0, None)
     return {
-        "grid": {"out_elec": series(np.full(N, 2.0)),
-                 "in_elec": series(sun * 0.5)},
+        "grid": {"out_elec": series(np.full(N, 2.0)), "in_elec": series(sun * 0.5)},
         "pv": {"out_elec": series(sun * 3.0)},
-        "battery": {"in_elec": series(np.where(hours < 12, 1.0, 0.0)),
-                    "out_elec": series(np.where(hours >= 18, 1.0, 0.0)),
-                    "storage_content": pd.Series(np.linspace(0, 5, N + 1))},
+        "battery": {
+            "in_elec": series(np.where(hours < 12, 1.0, 0.0)),
+            "out_elec": series(np.where(hours >= 18, 1.0, 0.0)),
+            "storage_content": pd.Series(np.linspace(0, 5, N + 1)),
+        },
         "household_load": {"in_elec": series(np.full(N, 0.8))},
-        "heat_pump": {"in_elec": series(np.full(N, 1.5)),
-                      "out_heat": series(np.full(N, 4.5))},
+        "heat_pump": {"in_elec": series(np.full(N, 1.5)), "out_heat": series(np.full(N, 4.5))},
         "dhw_load": {"in_heat": series(np.full(N, 0.5))},
         "thermalzone": {
-            "timeseries": pd.DataFrame({
-                "Heating Load": np.full(N, 4.0),
-                "Cooling Load": np.zeros(N),
-                "T_air": np.full(N, 21.5),
-                "T_m": np.full(N, 21.0),
-                "T_e": np.full(N, 2.0),
-            }, index=INDEX),
+            "timeseries": pd.DataFrame(
+                {
+                    "Heating Load": np.full(N, 4.0),
+                    "Cooling Load": np.zeros(N),
+                    "T_air": np.full(N, 21.5),
+                    "T_m": np.full(N, 21.0),
+                    "T_e": np.full(N, 2.0),
+                },
+                index=INDEX,
+            ),
             "static": {},
         },
     }
@@ -103,8 +106,7 @@ def test_bus_flows_resolves_the_zone_buses_from_a_spec(results):
     spec = SystemSpec()
     spec.add_bus("heat", carrier="heat")
     spec.add_bus("cool", carrier="cool")
-    spec.add_component("thermalzone", "zone5r1c", heat_bus="heat",
-                       cool_bus="cool")
+    spec.add_component("thermalzone", "zone5r1c", heat_bus="heat", cool_bus="cool")
 
     assert "thermalzone" in bus_flows(results, "heat", spec=spec)
     assert "thermalzone" not in bus_flows(results, "elec", spec=spec)
@@ -113,11 +115,11 @@ def test_bus_flows_resolves_the_zone_buses_from_a_spec(results):
 def test_bus_flows_accepts_a_spec_in_its_dict_form(results):
     """A spec that arrived as JSON was never a SystemSpec - and a producer
     which only ever emits the dict form is exactly the intended case."""
-    spec = {"version": "1",
-            "buses": {"heat": {"carrier": "heat"}, "cool": {"carrier": "cool"}},
-            "components": {"thermalzone": {"type": "zone5r1c",
-                                           "heat_bus": "heat",
-                                           "cool_bus": "cool"}}}
+    spec = {
+        "version": "1",
+        "buses": {"heat": {"carrier": "heat"}, "cool": {"carrier": "cool"}},
+        "components": {"thermalzone": {"type": "zone5r1c", "heat_bus": "heat", "cool_bus": "cool"}},
+    }
 
     assert "thermalzone" in bus_flows(results, "heat", spec=spec)
     assert "thermalzone" not in bus_flows(results, "elec", spec=spec)
@@ -136,7 +138,7 @@ def test_net_grid_exchange_is_import_minus_export(results):
 
 
 def test_net_grid_exchange_reports_a_missing_component(results):
-    with pytest.raises(KeyError, match="No component"):
+    with pytest.raises(ResultsError, match="No component"):
         net_grid_exchange(results, name="substation")
 
 
@@ -179,7 +181,7 @@ def test_dispatch_labels_pure_consumers_too(results):
 
 
 def test_dispatch_rejects_a_bus_nothing_touches(results):
-    with pytest.raises(ValueError, match="bus 'gas'"):
+    with pytest.raises(ResultsError, match="bus 'gas'"):
         plot_dispatch(results, "gas")
 
 
@@ -187,9 +189,7 @@ def test_window_narrows_the_data(results):
     full = plot_dispatch(results, "elec")
     windowed = plot_dispatch(results, "elec", window=12)
 
-    assert windowed.get_xlim()[1] - windowed.get_xlim()[0] < (
-        full.get_xlim()[1] - full.get_xlim()[0]
-    )
+    assert windowed.get_xlim()[1] - windowed.get_xlim()[0] < (full.get_xlim()[1] - full.get_xlim()[0])
 
 
 def test_window_accepts_a_date_range(results):
@@ -210,7 +210,7 @@ def test_storage_content_is_trimmed_to_the_time_index(results):
 
 def test_storage_reports_when_there_is_none(results):
     del results["battery"]
-    with pytest.raises(ValueError, match="storage content"):
+    with pytest.raises(ResultsError, match="storage content"):
         plot_storage(results)
 
 
@@ -225,8 +225,7 @@ def test_grid_exchange_shades_the_expensive_hours(results, price):
 
 def test_grid_exchange_keeps_price_aligned_under_a_window(results, price):
     """A window must narrow price and exchange together, not shift them."""
-    ax = plot_grid_exchange(results, price=price, window=("2010-01-01 17:00",
-                                                          "2010-01-01 20:00"))
+    ax = plot_grid_exchange(results, price=price, window=("2010-01-01 17:00", "2010-01-01 20:00"))
     # those four hours are all expensive, so the shading spans the window
     collection = ax.collections[0]
     assert collection.get_paths(), "the expensive hours were not shaded"

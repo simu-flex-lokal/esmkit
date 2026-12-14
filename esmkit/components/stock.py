@@ -1,254 +1,169 @@
-"""Stock solph components - the everyday building blocks of a system spec.
+"""Stock solph components, the everyday building blocks of a system spec.
 
-Units are kW, kWh and EUR/kWh throughout, and any parameter may be given
-either as a scalar or as an ``"@key"`` reference resolved against the
-``inputs`` mapping.
+Units are kW, kWh and EUR/kWh throughout. Any numeric parameter may be a scalar or a `"@key"` reference resolved
+against the inputs mapping.
 """
 
+from typing import Any
+
+import numpy as np
 from oemof import solph
 
-from ..core import registry
-from ..core.registry import factory
+from ..core.errors import SpecError
+from ..core.registry import CAPACITY_PARAMETERS, ComponentParams, factory
+
+STORAGE_PARAMETERS = (
+    "bus_in",
+    "bus_out",
+    "self_discharge_per_h",
+    "fixed_losses_absolute",
+    "charge_efficiency",
+    "discharge_efficiency",
+    "soc_min",
+    "soc_max",
+    "charge_power_limit",
+    "discharge_power_limit",
+    "charge_price",
+    "balanced",
+    "initial_soc",
+    *CAPACITY_PARAMETERS,
+)
+#: Default efficiency of each direction of a storage, so 0.9025 for the round trip.
+DEFAULT_STORAGE_EFFICIENCY = 0.95
 
 
-@factory("demand")
-def _demand(name, params, buses, inputs, n_steps, step_size_h):
-    """Fixed consumption: a ``Sink`` whose inflow is pinned to a profile.
-
-    Consumes ``bus`` and ``profile`` (kW per step).
-    """
-    bus = registry.bus(buses, params, "bus", name)
-    values = registry.profile(params, "profile", inputs, n_steps, name)
-
+@factory("demand", ("bus", "profile"))
+def _demand(params: ComponentParams) -> list[Any]:
+    """Fixed consumption: a Sink whose inflow is pinned to `profile` (kW)."""
+    bus = params.bus("bus")
     return [
         solph.components.Sink(
-            label=name, inputs={bus: solph.Flow(fix=values, nominal_capacity=1.0)}
+            label=params.name, inputs={bus: solph.Flow(fix=params.profile("profile"), nominal_capacity=1.0)}
         )
     ]
 
 
-@factory("source")
-def _source(name, params, buses, inputs, n_steps, step_size_h):
-    """Unconstrained supply: a ``Source`` feeding one bus.
+@factory("source", ("bus", "price", "capacity"))
+def _source(params: ComponentParams) -> list[Any]:
+    """Unconstrained supply: a Source at `price` (EUR/kWh, free by default) up to `capacity` (kW, unlimited)."""
+    flow = solph.Flow(variable_costs=params.profile("price", 0.0), nominal_capacity=params.get("capacity"))
+    return [solph.components.Source(label=params.name, outputs={params.bus("bus"): flow})]
 
-    Consumes ``bus``, ``price`` (EUR/kWh, free by default) and ``capacity``
-    (kW, unlimited by default).
+
+@factory("grid", ("bus", "import_price", "export_price", "max_import", "max_export"))
+def _grid(params: ComponentParams) -> list[Any]:
+    """Grid connection: an import Source, plus an export Sink where `export_price` is given.
+
+    Prices in EUR/kWh, `max_import` and `max_export` in kW.
     """
-    bus = registry.bus(buses, params, "bus", name)
-    price = registry.profile(params, "price", inputs, n_steps, name, default=0.0)
-    nominal = params.pop("capacity", None)
-    return [
-        solph.components.Source(
-            label=name,
-            outputs={bus: solph.Flow(variable_costs=price, nominal_capacity=nominal)},
-        )
-    ]
-
-
-@factory("grid")
-def _grid(name, params, buses, inputs, n_steps, step_size_h):
-    """Grid connection: an import ``Source``, plus an export ``Sink`` when
-    ``export_price`` is given.
-
-    Consumes ``bus``, ``import_price`` and ``export_price`` (EUR/kWh) and
-    ``max_import`` / ``max_export`` (kW).
-    """
-    bus = registry.bus(buses, params, "bus", name)
-    import_price = registry.profile(
-        params, "import_price", inputs, n_steps, name, default=0.0
+    bus = params.bus("bus")
+    import_flow = solph.Flow(
+        variable_costs=params.profile("import_price", 0.0), nominal_capacity=params.get("max_import")
     )
-    export_price = registry.profile(params, "export_price", inputs, n_steps, name)
-    max_import = params.pop("max_import", None)
-    max_export = params.pop("max_export", None)
-
-    nodes = [
-        solph.components.Source(
-            label=name + "_import",
-            outputs={
-                bus: solph.Flow(
-                    variable_costs=import_price, nominal_capacity=max_import
-                )
-            },
-        )
-    ]
+    nodes = [solph.components.Source(label=f"{params.name}_import", outputs={bus: import_flow})]
+    export_price = params.profile("export_price")
     if export_price is not None:
-        nodes.append(
-            solph.components.Sink(
-                label=name + "_export",
-                inputs={
-                    bus: solph.Flow(
-                        # Revenue is a cost with the opposite sign, so the
-                        # export price is negated; the branch only picks the
-                        # right negation for a scalar or for a sequence.
-                        variable_costs=-1.0 * export_price
-                        if not hasattr(export_price, "__len__")
-                        else [-p for p in export_price],
-                        nominal_capacity=max_export,
-                    )
-                },
-            )
-        )
+        # Revenue is a cost with the opposite sign.
+        export_flow = solph.Flow(variable_costs=-export_price, nominal_capacity=params.get("max_export"))
+        nodes.append(solph.components.Sink(label=f"{params.name}_export", inputs={bus: export_flow}))
     return nodes
 
 
-@factory("meter")
-def _meter(name, params, buses, inputs, n_steps, step_size_h):
-    """Metered link between two buses: a ``Converter`` from up to down.
-
-    Consumes ``bus_up``, ``bus_down``, ``price`` (EUR/kWh, charged on the
-    inflow), ``efficiency`` and ``max_power`` (kW on the outflow).
-    """
-    up = registry.bus(buses, params, "bus_up", name)
-    down = registry.bus(buses, params, "bus_down", name)
-    price = registry.profile(params, "price", inputs, n_steps, name, default=0.0)
-    efficiency = params.pop("efficiency", 1.0)
-    max_power = params.pop("max_power", None)
+@factory("meter", ("bus_up", "bus_down", "price", "efficiency", "max_power"))
+def _meter(params: ComponentParams) -> list[Any]:
+    """Metered link from `bus_up` to `bus_down`: `price` (EUR/kWh) on the inflow, `max_power` (kW) on the outflow."""
+    down = params.bus("bus_down")
     return [
         solph.components.Converter(
-            label=name,
-            inputs={up: solph.Flow(variable_costs=price)},
-            outputs={down: solph.Flow(nominal_capacity=max_power)},
-            conversion_factors={down: efficiency},
+            label=params.name,
+            inputs={params.bus("bus_up"): solph.Flow(variable_costs=params.profile("price", 0.0))},
+            outputs={down: solph.Flow(nominal_capacity=params.get("max_power"))},
+            conversion_factors={down: params.get("efficiency", 1.0)},
         )
     ]
 
 
-@factory("pv")
-def _pv(name, params, buses, inputs, n_steps, step_size_h):
-    """Photovoltaics: a ``Source`` driven by a specific yield profile.
+@factory("pv", ("bus", "specific_yield", "curtailable", *CAPACITY_PARAMETERS))
+def _pv(params: ComponentParams) -> list[Any]:
+    """Photovoltaics: a Source driven by `specific_yield` (kW per kW installed).
 
-    Consumes ``bus``, ``specific_yield`` (kW per kW installed),
-    ``curtailable`` (``maximum`` on the flow when true, ``fix`` when not),
-    ``wacc`` and either ``capacity`` (kW) or the capex keys that turn the
-    size into a solph ``Investment``.
+    `curtailable` makes the yield an upper bound instead of a fixed output. The size is `capacity` (kW) or comes
+    from the investment parameters.
     """
-    bus = registry.bus(buses, params, "bus", name)
-    yield_profile = registry.profile(params, "specific_yield", inputs, n_steps, name)
-    curtailable = params.pop("curtailable", True)
-    wacc = params.pop("wacc", 0.0)
-    nominal = registry.capacity(params, n_steps * step_size_h, wacc)
-
-    limit = {"maximum": yield_profile} if curtailable else {"fix": yield_profile}
-    return [
-        solph.components.Source(
-            label=name,
-            outputs={bus: solph.Flow(nominal_capacity=nominal, **limit)},
-        )
-    ]
+    yield_profile = params.profile("specific_yield")
+    limit = {"maximum": yield_profile} if params.get("curtailable", True) else {"fix": yield_profile}
+    flow = solph.Flow(nominal_capacity=params.capacity(), **limit)
+    return [solph.components.Source(label=params.name, outputs={params.bus("bus"): flow})]
 
 
-@factory("heat_pump")
-def _heat_pump(name, params, buses, inputs, n_steps, step_size_h):
-    """Heat pump: a ``Converter`` lifting ``bus_in`` power onto ``bus_out``.
+@factory("heat_pump", ("bus_in", "bus_out", "cop", *CAPACITY_PARAMETERS))
+def _heat_pump(params: ComponentParams) -> list[Any]:
+    """Heat pump: a Converter lifting power from `bus_in` onto `bus_out` at `cop` (-).
 
-    Consumes ``bus_in``, ``bus_out``, ``cop`` (-), ``wacc`` and either
-    ``capacity`` (kW of output) or the capex keys that turn the size into a
-    solph ``Investment``.
+    The size is `capacity` (kW of heat) or comes from the investment parameters.
     """
-    bus_in = registry.bus(buses, params, "bus_in", name)
-    bus_out = registry.bus(buses, params, "bus_out", name)
-    cop = registry.profile(params, "cop", inputs, n_steps, name)
-    wacc = params.pop("wacc", 0.0)
-    nominal = registry.capacity(params, n_steps * step_size_h, wacc)
-
-    # solph keys conversion_factors on the flow they belong to, and here that
-    # is the input flow, so the factor is the electricity per unit of heat,
-    # 1/COP. Hours whose COP is not positive have no defined inverse, so they
-    # are switched off through maximum=available instead.
-    if hasattr(cop, "__len__"):
-        conversion = [1.0 / c if c > 0 else 0.0 for c in cop]
-        available = [1.0 if c > 0 else 0.0 for c in cop]
-    else:
-        conversion = 1.0 / cop if cop > 0 else 0.0
-        available = 1.0 if cop > 0 else 0.0
-
+    bus_in, bus_out = params.bus("bus_in"), params.bus("bus_out")
+    cop = params.series("cop")
+    if cop is None:
+        raise SpecError(f"Component '{params.name}' needs a 'cop'")
+    nominal = params.capacity()
+    is_available = cop > 0
+    # solph keys a conversion factor on its flow, here the input, so the factor is the electricity per unit of
+    # heat, 1/COP. Steps without a positive COP have no inverse; the output's maximum switches them off.
+    electricity_per_heat = np.divide(1.0, cop, out=np.zeros_like(cop), where=is_available)
+    if nominal is None and not is_available.all():
+        raise SpecError(f"Component '{params.name}' has steps without a positive COP, which needs a capacity")
+    output = solph.Flow() if nominal is None else solph.Flow(nominal_capacity=nominal, maximum=is_available * 1.0)
     return [
         solph.components.Converter(
-            label=name,
+            label=params.name,
             inputs={bus_in: solph.Flow()},
-            outputs={
-                bus_out: solph.Flow(nominal_capacity=nominal, maximum=available)
-                if nominal is not None
-                else solph.Flow()
-            },
-
-            conversion_factors={bus_in: conversion},
+            outputs={bus_out: output},
+            conversion_factors={bus_in: electricity_per_heat},
         )
     ]
 
 
-@factory("battery")
-def _battery(name, params, buses, inputs, n_steps, step_size_h):
-    """Electricity storage: a ``GenericStorage`` with the shared storage
-    parameters listed on ``_storage``."""
-    return _storage(name, params, buses, inputs, n_steps, step_size_h)
+@factory("battery", STORAGE_PARAMETERS)
+def _battery(params: ComponentParams) -> list[Any]:
+    """Electricity storage: a GenericStorage with the parameters of `storage`."""
+    return [storage(params, params.profile("fixed_losses_absolute", 0.0))]
 
 
-@factory("thermal_storage")
-def _thermal_storage(name, params, buses, inputs, n_steps, step_size_h):
-    """Heat storage: as ``battery``, plus a constant standby loss.
+@factory("thermal_storage", (*STORAGE_PARAMETERS, "standby_loss_kW"))
+def _thermal_storage(params: ComponentParams) -> list[Any]:
+    """Heat storage: as `battery`; `standby_loss_kW` names the constant loss in kW, solph's fixed_losses_absolute."""
+    if params.get("standby_loss_kW") is not None and params.get("fixed_losses_absolute") is not None:
+        raise SpecError(f"Component '{params.name}' gives both 'standby_loss_kW' and 'fixed_losses_absolute'")
+    standby = params.profile("standby_loss_kW")
+    return [storage(params, params.profile("fixed_losses_absolute", 0.0) if standby is None else standby)]
 
-    Consumes ``standby_loss_kW`` on top of the ``_storage`` parameters.
+
+def storage(params: ComponentParams, fixed_losses_kw: Any) -> Any:
+    """The GenericStorage behind `battery` and `thermal_storage`, losing `fixed_losses_kw` per step.
+
+    Reads `bus_in`, `bus_out`, `self_discharge_per_h` (1/h), `charge_efficiency` and `discharge_efficiency`,
+    `soc_min` and `soc_max` (shares of the capacity), `charge_power_limit` and `discharge_power_limit` (kW),
+    `charge_price` (EUR/kWh charged, free by default), `balanced`, `initial_soc`, and `capacity` (kWh) or the
+    investment parameters. A `charge_price` above what shifting can earn keeps the storage out of any arbitrage:
+    it is then used only where the system is infeasible without it. A given `initial_soc` means an open horizon,
+    so it replaces solph's periodic balance (end equals start).
     """
-    # standby_loss_kW is only a domain-flavoured alias for solph's
-    # fixed_losses_absolute; both name the same kW lost per step.
-    params.setdefault("fixed_losses_absolute", params.pop("standby_loss_kW", 0.0))
-    return _storage(name, params, buses, inputs, n_steps, step_size_h)
-
-
-def _storage(name, params, buses, inputs, n_steps, step_size_h):
-    """Build the ``GenericStorage`` behind ``battery`` and ``thermal_storage``.
-
-    Consumes ``bus_in``, ``bus_out``, ``self_discharge_per_h`` (1/h),
-    ``fixed_losses_absolute`` (kW), ``charge_efficiency`` and
-    ``discharge_efficiency``, ``soc_min`` / ``soc_max`` (fractions of the
-    capacity), ``charge_power_limit`` / ``discharge_power_limit`` (kW),
-    ``charge_price`` (EUR/kWh charged, free by default), ``balanced``,
-    ``initial_soc``, ``wacc`` and either ``capacity`` (kWh) or the capex keys
-    that turn the size into a solph ``Investment``.
-
-    A ``charge_price`` above what shifting can earn keeps the storage out of
-    any arbitrage: it is then only used where the system is infeasible
-    without it.
-    """
-    bus_in = registry.bus(buses, params, "bus_in", name)
-    bus_out = registry.bus(buses, params, "bus_out", name)
-    wacc = params.pop("wacc", 0.0)
-    nominal = registry.capacity(params, n_steps * step_size_h, wacc)
-    losses = registry.profile(
-        params, "fixed_losses_absolute", inputs, n_steps, name, default=0.0
+    initial = params.get("initial_soc")
+    charge = solph.Flow(
+        nominal_capacity=params.get("charge_power_limit"), variable_costs=params.profile("charge_price", 0.0)
     )
-    charge_price = registry.profile(
-        params, "charge_price", inputs, n_steps, name, default=0.0
+    return solph.components.GenericStorage(
+        label=params.name,
+        loss_rate=params.get("self_discharge_per_h", 0.0),
+        fixed_losses_absolute=fixed_losses_kw,
+        inflow_conversion_factor=params.get("charge_efficiency", DEFAULT_STORAGE_EFFICIENCY),
+        outflow_conversion_factor=params.get("discharge_efficiency", DEFAULT_STORAGE_EFFICIENCY),
+        min_storage_level=params.get("soc_min", 0.0),
+        max_storage_level=params.get("soc_max", 1.0),
+        balanced=params.get("balanced", True) if initial is None else False,
+        initial_storage_level=initial,
+        inputs={params.bus("bus_in"): charge},
+        outputs={params.bus("bus_out"): solph.Flow(nominal_capacity=params.get("discharge_power_limit"))},
+        nominal_capacity=params.capacity(),
     )
-
-    kwargs = dict(
-        loss_rate=params.pop("self_discharge_per_h", 0.0),
-        fixed_losses_absolute=losses,
-        inflow_conversion_factor=params.pop("charge_efficiency", 0.95),
-        outflow_conversion_factor=params.pop("discharge_efficiency", 0.95),
-        min_storage_level=params.pop("soc_min", 0.0),
-        max_storage_level=params.pop("soc_max", 1.0),
-        balanced=params.pop("balanced", True),
-        inputs={
-            bus_in: solph.Flow(
-                nominal_capacity=params.pop("charge_power_limit", None),
-                variable_costs=charge_price,
-            )
-        },
-        outputs={
-            bus_out: solph.Flow(
-                nominal_capacity=params.pop("discharge_power_limit", None)
-            )
-        },
-        nominal_capacity=nominal,
-    )
-    initial = params.pop("initial_soc", None)
-    if initial is not None:
-        # A given starting level only means something on an open horizon, so
-        # it replaces solph's default periodic balance (end == start) rather
-        # than being fought by it.
-        kwargs["initial_storage_level"] = initial
-        kwargs["balanced"] = False
-
-    return [solph.components.GenericStorage(label=name, **kwargs)]

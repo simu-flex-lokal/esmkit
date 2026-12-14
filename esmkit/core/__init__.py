@@ -1,2 +1,1 @@
-"""Framework-independent core of the kit; it must never import from
-``esmkit.components``, which are plugins that register themselves."""
+"""The framework-independent core of the kit; it never imports `esmkit.components`, which register themselves."""

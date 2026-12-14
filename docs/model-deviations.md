@@ -28,8 +28,8 @@ counterpart to the constant longwave radiation term in `tsib.envelope.gains`
 (about 19 kWh/m2a over the heating season). A benchmark that is uncalibrated at
 three larger points cannot arbitrate an 11 kWh/m2a question.
 
-The golden fixtures were regenerated from the corrected model; they no longer
-pin parity with the pre-migration stack. See `test/data/golden/golden_meta.json`.
+The figures were measured on the TABULA reference building whose inputs are in
+`docs/data/` (DE.N.SFH.06.Gen.ReEx.001.001, 173.25 m2).
 
 ## 1. The surface gain is spent twice, and there is no air-node gain
 
@@ -65,7 +65,7 @@ that the 5R1C model overestimates cooling demand against VDI 6007 (p. 33).
 *Consequence*: summer overheating is relieved at zero cost, so the reported
 cooling load is an unpriced upper bound and the zone never trades summer comfort
 against anything else in the system. Attach a `cool_bus` whenever cooling should
-compete for money or capacity - the parity fixture does exactly that.
+compete for money or capacity.
 
 ## 4. The mass balance steps forward, not backward
 
@@ -113,13 +113,9 @@ will disagree with the same horizon solved from a fixed start.
 
 ## Before changing any of this
 
-Each of these four changes the numbers, and `test/test_zone.py` will go red the
-moment one moves. That is the point: the fixtures catch drift, they do not tell
-you which formulation is right. If you change one deliberately, regenerate the
-expected half of the fixture and record what changed and why in
-`test/data/golden/golden_meta.json`, as the 2026-09-09 entry does.
-
-Note what the fixtures cannot do: they cannot arbitrate between formulations,
-and neither can the TABULA figure - see the section above. Deciding whether a
-balance is right needs a reference with the same node structure, which neither
-TABULA nor the golden fixture is.
+`test/test_zone.py` checks the zone against references with the same node
+structure, computed by hand: the steady state of the 5R1C network and the energy
+balance over a cyclic horizon, which counts the surface gain twice as item 1
+says. A change to one of the balances fails them until the hand reference is
+changed with it, so a deliberate change shows up as a change to both. The TABULA
+figure cannot arbitrate between formulations - see the section above.

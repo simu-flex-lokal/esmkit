@@ -24,5 +24,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev --extra highs
 
+      - name: Lint
+        run: uv run ruff check && uv run ruff format --check
+
+      - name: Type check
+        run: uv run mypy esmkit
+
       - name: Run tests
-        run: uv run pytest --cov esmkit --cov-report term-missing test/
+        run: uv run pytest --cov esmkit --cov-report term-missing

@@ -1,8 +1,6 @@
-"""The component registry and the base classes: what the kit registers, how a
-third party registers its own, and the guard against unwired pyomo blocks."""
+"""The component registry and the base classes: what the kit registers, how a third party registers its own, and the
+guard against unwired pyomo blocks."""
 
-
-import numpy as np
 import pandas as pd
 import pytest
 from oemof import solph
@@ -11,6 +9,7 @@ from pyomo.core.base.block import ScalarBlock
 
 from esmkit import (
     COMPONENT_FACTORIES,
+    ComponentError,
     EsmBlock,
     EsmComponent,
     SystemSpec,
@@ -29,31 +28,34 @@ def hours(n=24):
 
 def test_registry_covers_the_kit():
     expected = {
-        "demand", "source", "grid", "meter", "pv",
-        "heat_pump", "battery", "thermal_storage", "zone5r1c",
+        "demand",
+        "source",
+        "grid",
+        "meter",
+        "pv",
+        "heat_pump",
+        "battery",
+        "thermal_storage",
+        "zone5r1c",
     }
     assert expected <= set(COMPONENT_FACTORIES)
 
 
 def test_duplicate_factory_is_rejected():
-    with pytest.raises(ValueError, match="Duplicate component factory 'grid'"):
-        factory("grid")(lambda *args: [])
+    with pytest.raises(ComponentError, match="Duplicate component factory 'grid'"):
+        factory("grid", ())(lambda _params: [])
 
 
 def test_a_factory_registers_from_outside_the_package():
-    from esmkit import bus, capacity
-
-    @factory("chp")
-    def _chp(name, params, buses, inputs, n_steps, step_size_h):
-        fuel = bus(buses, params, "bus_fuel", name)
-        elec = bus(buses, params, "bus_elec", name)
-        nominal = capacity(params, n_steps * step_size_h, params.pop("wacc", 0.0))
+    @factory("chp", ("bus_fuel", "bus_elec", "capacity", "electrical_efficiency"))
+    def _chp(params):
+        elec = params.bus("bus_elec")
         return [
             solph.components.Converter(
-                label=name,
-                inputs={fuel: solph.Flow(nominal_capacity=nominal)},
+                label=params.name,
+                inputs={params.bus("bus_fuel"): solph.Flow(nominal_capacity=params.capacity())},
                 outputs={elec: solph.Flow()},
-                conversion_factors={elec: params.pop("electrical_efficiency", 0.35)},
+                conversion_factors={elec: params.get("electrical_efficiency", 0.35)},
             )
         ]
 
@@ -69,9 +71,7 @@ def test_a_factory_registers_from_outside_the_package():
         model, _ = solve(es)
         results = node_results(model, nodes)
 
-        assert results["chp"]["out_elec"].sum() == pytest.approx(
-            results["chp"]["in_gas"].sum() * 0.35
-        )
+        assert results["chp"]["out_elec"].sum() == pytest.approx(results["chp"]["in_gas"].sum() * 0.35)
     finally:
         COMPONENT_FACTORIES.pop("chp")
 
@@ -104,17 +104,15 @@ def test_block_without_constraint_group_is_rejected():
         def constraint_group(self):
             return OrphanBlock
 
-    @factory("orphan")
-    def _orphan(name, params, buses, inputs, n_steps, step_size_h):
-        return [
-            OrphanComponent(label=name, inputs={buses[params["bus"]]: solph.Flow()})
-        ]
+    @factory("orphan", ("bus",))
+    def _orphan(params):
+        return [OrphanComponent(label=params.name, inputs={params.bus("bus"): solph.Flow()})]
 
     spec = SystemSpec()
     spec.add_bus("elec")
     spec.add_component("orphan", "orphan", bus="elec")
     try:
-        with pytest.raises(TypeError, match="CONSTRAINT_GROUP"):
+        with pytest.raises(ComponentError, match="CONSTRAINT_GROUP"):
             build_system(spec, {}, hours())
     finally:
         COMPONENT_FACTORIES.pop("orphan")
@@ -162,8 +160,13 @@ def test_investment_scaling_is_resolution_independent():
         spec = SystemSpec()
         spec.add_bus("elec")
         spec.add_component(
-            "pv", "pv", bus="elec", specific_yield=0.5, wacc=0.05,
-            capex_per_unit=1000.0, lifetime=20.0,
+            "pv",
+            "pv",
+            bus="elec",
+            specific_yield=0.5,
+            wacc=0.05,
+            capex_per_unit=1000.0,
+            lifetime=20.0,
         )
         spec.add_component("demand", "demand", bus="elec", profile=1.0)
         _, nodes = build_system(spec, {}, index)
@@ -196,9 +199,7 @@ def test_meter_is_a_lossless_transfer():
     spec.add_bus("grid_bus")
     spec.add_bus("steuerbar")
     spec.add_component("supply", "source", bus="grid_bus", price=0.0)
-    spec.add_component(
-        "meter", "meter", bus_up="grid_bus", bus_down="steuerbar", price=0.10
-    )
+    spec.add_component("meter", "meter", bus_up="grid_bus", bus_down="steuerbar", price=0.10)
     spec.add_component("demand", "demand", bus="steuerbar", profile=3.0)
 
     es, nodes = build_system(spec, {}, hours())
@@ -235,5 +236,5 @@ def test_a_component_reports_its_own_results():
     es, nodes = build_system(spec, {}, hours(6))
     model, _ = solve(es)
 
-    nodes["demand"].results = lambda model, index: {"custom": 42}
+    nodes["demand"].results = lambda _model, _index: {"custom": 42}
     assert node_results(model, nodes)["demand"] == {"custom": 42}

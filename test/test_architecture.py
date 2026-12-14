@@ -1,0 +1,132 @@
+"""The dependency rule inside esmkit and the boundaries to foreign code, checked by an AST scan of the package."""
+
+import ast
+import sys
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
+import pytest
+
+PACKAGE_ROOT = Path(__file__).parents[1]
+
+#: Foreign packages and the only modules that may import them.
+ONLY_IN = {
+    "matplotlib": ("esmkit.plotting",),
+    "pyomo.contrib.appsi": ("esmkit.core.solverutils",),
+    "pyomo.opt": ("esmkit.core.solverutils",),
+    "highspy": (),
+    "gurobipy": (),
+}
+
+
+def within(module: str, prefix: str) -> bool:
+    """Whether `module` is `prefix` or lies below it, matched on dotted boundaries."""
+    return module == prefix or module.startswith(f"{prefix}.")
+
+
+def within_any(module: str, prefixes: Iterable[str]) -> bool:
+    return any(within(module, prefix) for prefix in prefixes)
+
+
+def module_name(path: Path) -> str:
+    parts = path.relative_to(PACKAGE_ROOT).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def resolved_base(node: ast.ImportFrom, module: str, *, is_package: bool) -> str:
+    """The absolute module of `from … import`, with relative imports resolved through their level."""
+    if node.level == 0:
+        return node.module or ""
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    base = package[: len(package) - node.level + 1]
+    return ".".join([*base, node.module] if node.module else base)
+
+
+def imported_modules(source: str, module: str, *, is_package: bool) -> set[str]:
+    """Every module `source` imports; `from a import b` yields a and a.b, since b may be a submodule."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = resolved_base(node, module, is_package=is_package)
+            names.add(base)
+            names.update(f"{base}.{alias.name}" for alias in node.names)
+    return names
+
+
+def scan() -> dict[str, set[str]]:
+    """Module name -> imported modules, for every module of the package."""
+    return {
+        module_name(path): imported_modules(
+            path.read_text(encoding="utf-8"), module_name(path), is_package=path.name == "__init__.py"
+        )
+        for path in sorted((PACKAGE_ROOT / "esmkit").rglob("*.py"))
+    }
+
+
+IMPORTS = scan()
+
+
+def core_violations(imports: Mapping[str, set[str]]) -> list[str]:
+    """Imports of esmkit.core that reach the components or the package root, which imports the components."""
+    return [
+        f"{module} imports {name}"
+        for module, names in sorted(imports.items())
+        if within(module, "esmkit.core")
+        for name in sorted(names)
+        if within(name, "esmkit.components") or within(name, "esmkit.plotting") or name == "esmkit"
+    ]
+
+
+def misplaced_imports(imports: Mapping[str, set[str]], package: str, only_in: tuple[str, ...]) -> list[str]:
+    return [
+        f"{module} imports {package}"
+        for module, names in sorted(imports.items())
+        if module not in only_in and any(within(name, package) for name in names)
+    ]
+
+
+def test_core_never_imports_a_component():
+    assert core_violations(IMPORTS) == []
+
+
+@pytest.mark.parametrize(("package", "only_in"), sorted(ONLY_IN.items()))
+def test_foreign_package_is_imported_only_where_it_belongs(package, only_in):
+    assert misplaced_imports(IMPORTS, package, only_in) == []
+
+
+def test_components_use_no_solver():
+    used = {name for module, names in IMPORTS.items() if within(module, "esmkit.components") for name in names}
+    assert not any(within_any(name, ("pyomo.opt", "pyomo.contrib")) for name in used)
+
+
+def test_the_scan_finds_the_package():
+    assert {"esmkit", "esmkit.core.spec", "esmkit.components.zone5r1c"} <= set(IMPORTS)
+
+
+def test_relative_imports_are_resolved():
+    imports = imported_modules(
+        "from ..core import registry\nfrom .zone5r1c import X", "esmkit.components.stock", is_package=False
+    )
+    assert {"esmkit.core.registry", "esmkit.components.zone5r1c"} <= imports
+    assert "esmkit.core.spec" in imported_modules("from .spec import SystemSpec", "esmkit.core", is_package=True)
+
+
+def test_the_rules_catch_violations():
+    imports = {
+        "esmkit.core.spec": {"esmkit.components.stock"},
+        "esmkit.core.x": {"esmkit"},
+        "esmkit.core.y": {"esmkitx"},
+    }
+    assert core_violations(imports) == [
+        "esmkit.core.spec imports esmkit.components.stock",
+        "esmkit.core.x imports esmkit",
+    ]
+    assert misplaced_imports({"esmkit.core.spec": {"matplotlib.pyplot"}}, "matplotlib", ("esmkit.plotting",)) == [
+        "esmkit.core.spec imports matplotlib"
+    ]
+
+
+def test_the_standard_library_is_known():
+    assert "ast" in sys.stdlib_module_names
