@@ -128,18 +128,22 @@ constrains nothing. `build_system` raises rather than let that happen.
 `detect_solver()` honours the `SOLVER` environment variable first, then tries `gurobi`, `cplex`,
 `scip`, `cbc`, `highs` in that order — commercial solvers first, HiGHS last as the free fallback.
 Install one with the `[highs]` or `[gurobi]` extra, or bring your own (`apt install coinor-cbc`).
-HiGHS is driven through `pyomo.contrib.appsi` and retries with progressively more conservative
-settings if a run does not terminate optimally. Every solver's termination condition is checked:
-`solve` returns the model and a `SolveReport` (solver, termination condition, options), and raises
-`SolveError`, a `RuntimeError`, when a run ends without an optimal solution. `glpk` is explicitly
-refused: it is a MILP solver, but it fails on badly conditioned models such as the 5R1C zone. See
+HiGHS is driven through `pyomo.contrib.appsi` on one thread, as the other solvers run without given
+options, and retries with progressively more conservative interior point settings if a run does not
+terminate optimally. The retries stop at a run that proves the model infeasible or unbounded.
+Every solver's termination condition is checked: `solve` returns the model and a `SolveReport`
+(solver, termination condition, options), and raises `SolveError`, a `RuntimeError`, when a solve
+ends without an optimal solution; its `attempts` list every run with its options and termination
+condition. `solve(..., time_limit_s=60)` bounds the whole solve, every HiGHS retry together, and
+raises `TimeLimitError`, a `SolveError`, when the limit is reached. `glpk` is explicitly refused: it
+is a MILP solver, but it fails on badly conditioned models such as the 5R1C zone. See
 `esmkit/core/solverutils.py`.
 
 ## Errors
 
 Every error esmkit raises derives from `EsmkitError`: `SpecError` (also a `ValueError`) for a spec,
 a parameter or an input series that cannot be built, `SolveError` for a solve without an optimal
-solution, `ComponentError` for a component type defined wrongly, `ResultsError` for a series the
+solution and its `TimeLimitError` for one that reached its time limit, `ComponentError` for a component type defined wrongly, `ResultsError` for a series the
 results do not hold. Validation collects every problem before it raises.
 
 ## Reading the results

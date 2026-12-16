@@ -14,17 +14,23 @@ type NodeResults = dict[str, Any]
 
 
 def solve(
-    model_or_system: Any, solver: str | None = None, *, tee: bool = False, options: Mapping[str, Any] | None = None
+    model_or_system: Any,
+    solver: str | None = None,
+    *,
+    tee: bool = False,
+    options: Mapping[str, Any] | None = None,
+    time_limit_s: float | None = None,
 ) -> tuple[Any, SolveReport]:
     """Solve an energy system, or a model already built and modified; SolveError unless the solve ends optimal.
 
     A `solph.EnergySystem` is wrapped in a `solph.Model` here. `solver` is detected when omitted, and `options`
-    replace the solver's defaults. Returns the solved model and the report of the solve.
+    replace the solver's defaults. `time_limit_s` bounds the solve, every run of the HiGHS ladder together (s; None: no
+    limit); reaching it raises TimeLimitError, a SolveError. Returns the solved model and the report of the solve.
     """
     model = model_or_system
     if isinstance(model_or_system, solph.EnergySystem):
         model = solph.Model(model_or_system)
-    return model, solve_model(model, solver=solver, tee=tee, options=options)
+    return model, solve_model(model, solver=solver, tee=tee, options=options, time_limit_s=time_limit_s)
 
 
 def objective_value(model: Any) -> float:

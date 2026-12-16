@@ -16,7 +16,7 @@ from .components import (
 )
 from .core.analysis import bus_flows, net_grid_exchange
 from .core.base import EsmBlock, EsmComponent, assert_constraint_groups
-from .core.errors import ComponentError, EsmkitError, ResultsError, SolveError, SpecError
+from .core.errors import ComponentError, EsmkitError, ResultsError, SolveAttempt, SolveError, SpecError, TimeLimitError
 from .core.investment import annuity_factor
 from .core.profiles import resolve_profile
 from .core.registry import (
@@ -49,12 +49,14 @@ __all__ = [
     "EsmkitError",
     "HeatingLimit",
     "ResultsError",
+    "SolveAttempt",
     "SolveError",
     "SolveReport",
     "SpecError",
     "SystemSpec",
     "ThermalZone5R1C",
     "ThermalZone5R1CBlock",
+    "TimeLimitError",
     "ZoneParameters",
     "ZoneSeries",
     "annuity_factor",
