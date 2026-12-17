@@ -1,9 +1,9 @@
-"""A third-party component: a CHP unit registered from outside the library.
+"""A component of one's own: a CHP unit defined outside the library.
 
-Nothing in esmkit knows about combined heat and power. This script defines a `chp` component in user code, registers
-it with `@factory("chp", ...)` and uses it in a spec exactly like a built-in type: no fork, no patch, no import of
-anything private. That is the extension point: a factory names the parameters it accepts and returns solph nodes,
-and the registry is global.
+Nothing in esmkit knows about combined heat and power. This script defines a `Chp` component in user code, derived
+from `esmkit.components.Component`, and puts it into a system exactly like a stock component: no fork, no patch, no
+import of anything private. A component is a frozen dataclass that names its buses, builds its solph nodes on them
+and reads its result back from the solved model.
 
 The system is a small district: a gas grid, an electricity grid with a time-varying import price, a backup boiler, a
 heat and an electricity demand, and the CHP tying gas, power and heat together. Run it with
@@ -11,71 +11,94 @@ heat and an electricity demand, and the CHP tying gas, power and heat together. 
 """
 
 import logging
-from typing import Any
+from dataclasses import KW_ONLY, dataclass
 
 import numpy as np
 import pandas as pd
 from oemof import solph
 
-from esmkit import CAPACITY_PARAMETERS, ComponentParams, SystemSpec, build_system, factory, node_results, solve
+from esmkit import System, solve
+from esmkit.components import BuildContext, Built, Bus, Component, Demand, Grid, Solved, Source
 
 LOGGER = logging.getLogger(__name__)
 
 
-@factory(
-    "chp", ("bus_fuel", "bus_elec", "bus_heat", "electrical_efficiency", "thermal_efficiency", *CAPACITY_PARAMETERS)
-)
-def _chp(params: ComponentParams) -> list[Any]:
-    """A gas-fired CHP unit: one converter, fuel in, power and heat out; the capacity is on the fuel input (kW)."""
-    elec, heat = params.bus("bus_elec"), params.bus("bus_heat")
-    return [
-        solph.components.Converter(
-            label=params.name,
-            inputs={params.bus("bus_fuel"): solph.Flow(nominal_capacity=params.capacity())},
-            outputs={elec: solph.Flow(), heat: solph.Flow()},
-            conversion_factors={
-                elec: params.get("electrical_efficiency", 0.35),
-                heat: params.get("thermal_efficiency", 0.50),
-            },
+@dataclass(frozen=True, eq=False)
+class ChpResult:
+    """The CHP's gas input, electricity and heat output, kW."""
+
+    gas_kw: "pd.Series[float]"
+    electricity_kw: "pd.Series[float]"
+    heat_kw: "pd.Series[float]"
+
+
+@dataclass(frozen=True, eq=False)
+class Chp(Component[ChpResult]):
+    """A gas-fired CHP unit: one converter, gas in, electricity and heat out; `capacity_kw` bounds the gas input."""
+
+    name: str
+    _: KW_ONLY
+    gas_bus: Bus
+    electricity_bus: Bus
+    heat_bus: Bus
+    capacity_kw: float
+    electrical_efficiency_ratio: float = 0.35
+    thermal_efficiency_ratio: float = 0.50
+
+    def build(self, context: BuildContext) -> Built:
+        """One solph converter on the three buses."""
+        electricity, heat = context.bus(self.electricity_bus), context.bus(self.heat_bus)
+        converter = solph.components.Converter(
+            label=self.name,
+            inputs={context.bus(self.gas_bus): solph.Flow(nominal_capacity=self.capacity_kw)},
+            outputs={electricity: solph.Flow(), heat: solph.Flow()},
+            conversion_factors={electricity: self.electrical_efficiency_ratio, heat: self.thermal_efficiency_ratio},
         )
-    ]
+        return Built((converter,))
+
+    def result(self, solved: Solved, built: Built) -> ChpResult:
+        """The flows on the converter's three edges."""
+        converter = built.nodes[0]
+        gas = next(iter(converter.inputs))
+        outputs = {bus.label: bus for bus in converter.outputs}
+        electricity, heat = outputs[self.electricity_bus.name], outputs[self.heat_bus.name]
+        return ChpResult(
+            gas_kw=solved.flow(gas, converter),
+            electricity_kw=solved.flow(converter, electricity),
+            heat_kw=solved.flow(converter, heat),
+        )
 
 
-def district() -> tuple[SystemSpec, dict[str, Any], pd.DatetimeIndex]:
-    """The spec, inputs and two days of hours of the district."""
+def district() -> tuple[System, Chp, Source, Grid]:
+    """The district over two days of hours, its CHP, backup boiler and grid."""
     index = pd.date_range("2026-01-05", periods=48, freq="h", tz="UTC")
-    inputs = {
-        "elecPrice": np.where((index.hour >= 17) & (index.hour < 21), 0.45, 0.12),
-        "heatDemand": np.full(len(index), 4.0),
-        "elecDemand": np.full(len(index), 1.5),
-    }
-    spec = SystemSpec()
-    spec.add_bus("gas", carrier="gas")
-    spec.add_bus("elec", carrier="electricity")
-    spec.add_bus("heat", carrier="heat")
-    spec.add_component("gas_grid", "source", bus="gas", price=0.08)
-    spec.add_component("grid", "grid", bus="elec", import_price="@elecPrice")
-    spec.add_component("boiler_backup", "source", bus="heat", price=0.20)
-    spec.add_component("heat_demand", "demand", bus="heat", profile="@heatDemand")
-    spec.add_component("elec_demand", "demand", bus="elec", profile="@elecDemand")
-    spec.add_component(
-        "chp", "chp", bus_fuel="gas", bus_elec="elec", bus_heat="heat", capacity=12.0, electrical_efficiency=0.35
+    gas, electricity = Bus("gas", carrier="gas"), Bus("electricity", carrier="electricity")
+    heat = Bus("heat", carrier="heat")
+    price = pd.Series(np.where((index.hour >= 17) & (index.hour < 21), 0.45, 0.12), index=index)
+    chp = Chp("chp", gas_bus=gas, electricity_bus=electricity, heat_bus=heat, capacity_kw=12.0)
+    boiler = Source("boiler_backup", bus=heat, price_eur_per_kwh=0.20)
+    grid = Grid("grid", bus=electricity, import_price_eur_per_kwh=price)
+    parts = (
+        Source("gas_grid", bus=gas, price_eur_per_kwh=0.08),
+        grid,
+        boiler,
+        Demand("heat_demand", bus=heat, profile_kw=4.0),
+        Demand("electricity_demand", bus=electricity, profile_kw=1.5),
+        chp,
     )
-    return spec, inputs, index
+    return System(index, parts), chp, boiler, grid
 
 
 def main() -> dict[str, float]:
     """Solve the district and return the energies in kWh."""
-    spec, inputs, index = district()
-    es, nodes = build_system(spec, inputs, index)
-    model, _ = solve(es)
-    results = node_results(model, nodes, index=index)
+    system, chp, boiler, grid = district()
+    solution = solve(system)
     return {
-        "gas input": results["chp"]["in_gas"].sum(),
-        "electricity generated": results["chp"]["out_elec"].sum(),
-        "heat generated": results["chp"]["out_heat"].sum(),
-        "backup boiler heat": results["boiler_backup"]["out_heat"].sum(),
-        "grid import": results["grid"]["out_elec"].sum(),
+        "gas input": solution[chp].gas_kw.sum(),
+        "electricity generated": solution[chp].electricity_kw.sum(),
+        "heat generated": solution[chp].heat_kw.sum(),
+        "backup boiler heat": solution[boiler].supply_kw.sum(),
+        "grid import": solution[grid].import_kw.sum(),
     }
 
 

@@ -18,8 +18,11 @@ import numpy.typing as npt
 import pandas as pd
 from matplotlib.axes import Axes
 
-from .core.analysis import bus_flows, net_grid_exchange
+from .components.results import StorageResult
+from .core.component import Bus
 from .core.errors import ResultsError
+from .core.series import Series
+from .core.solution import Solution
 
 #: The same colour for the same thing across figures.
 COLORS = {
@@ -30,19 +33,23 @@ COLORS = {
     "secondary": "#8c8c8c",
     "cool": "#4a90a4",
 }
-#: Colours of the component names a building model typically uses; any other name takes the next fallback colour.
+#: Colours by the last part of a node's label, the names `esmkit.Building` gives its parts; any other name takes the
+#: next fallback colour.
 ROLE_COLORS = {
+    "import": COLORS["grid"],
+    "export": "#6b9a6b",
     "grid": COLORS["grid"],
     "pv": COLORS["pv"],
+    "pv_feed": COLORS["pv"],
     "battery": COLORS["battery"],
     "heat_pump": COLORS["heat"],
-    "hp": COLORS["heat"],
-    "buffer": "#e08a4a",
+    "backup_heater": "#8c2d04",
+    "thermal_storage": "#e08a4a",
     "heat_supply": COLORS["heat"],
-    "cool_supply": COLORS["cool"],
-    "thermalzone": COLORS["secondary"],
-    "dhw_load": "#7fa8c4",
-    "household_load": COLORS["secondary"],
+    "thermal_model": COLORS["secondary"],
+    "space_heat": COLORS["secondary"],
+    "hot_water": "#7fa8c4",
+    "electricity_demand": COLORS["secondary"],
 }
 FALLBACK_COLORS = ("#6a51a3", "#31a354", "#d95f0e", "#756bb1", "#636363")
 RC_PARAMS = {
@@ -70,8 +77,9 @@ def use_style(**overrides: Any) -> Iterator[None]:
 
 
 def _color(name: str, cycle: Iterator[str] | None = None) -> str:
-    if name in ROLE_COLORS:
-        return ROLE_COLORS[name]
+    role = name.rsplit(".", 1)[-1]
+    if role in ROLE_COLORS:
+        return ROLE_COLORS[role]
     return next(cycle) if cycle is not None else COLORS["secondary"]
 
 
@@ -106,20 +114,6 @@ def _window(obj: Any, window: Any) -> Any:
     return obj.loc[window]
 
 
-def _time_index(results: Mapping[str, Any]) -> pd.DatetimeIndex | None:
-    """Any datetime index found in a results dict, for series that lack one."""
-    for res in results.values():
-        if not isinstance(res, dict):
-            continue
-        frame = res.get("timeseries")
-        candidates = [frame] if frame is not None else []
-        candidates += [value for value in res.values() if isinstance(value, pd.Series)]
-        for candidate in candidates:
-            if isinstance(candidate.index, pd.DatetimeIndex):
-                return candidate.index
-    return None
-
-
 def _stack(ax: Axes, flows: pd.DataFrame) -> None:
     """Supply stacked above zero, demand below; each component labelled once, on the side it first appears."""
     cycle = itertools.cycle(FALLBACK_COLORS)
@@ -140,54 +134,41 @@ def _stack(ax: Axes, flows: pd.DataFrame) -> None:
 
 
 def plot_dispatch(  # noqa: PLR0913 - keyword-only display options of a matplotlib-style plot
-    results: Mapping[str, Any],
-    bus: str,
+    solution: Solution,
+    bus: Bus,
     *,
     ax: Axes | None = None,
     window: Any = None,
-    spec: Any = None,
     net: bool = True,
     title: str | None = None,
 ) -> Axes:
-    """Every flow on one bus in kW, stacked: supply above zero, demand below.
-
-    `spec` resolves the thermal zone's buses; `net` also draws the net balance, which should sit on zero.
-    """
+    """Every flow on one bus in kW, stacked: supply above zero, demand below; `net` also draws the net balance, which
+    should sit on zero."""
     ax = _ax(ax)
-    flows = _window(bus_flows(results, bus, spec=spec), window)
-    if flows.empty:
-        raise ResultsError(f"No component in the results touches bus '{bus}'")
+    flows = _window(solution.bus_flows(bus), window)
     _stack(ax, flows)
     if net:
         ax.step(flows.index, flows.sum(axis=1).to_numpy(), where="post", color="black", lw=0.8, ls=":", label="net")
     ax.axhline(0, color="black", lw=0.6)
     ax.set_ylabel("kW")
-    ax.set_title(title if title is not None else f"Dispatch on '{bus}'")
+    ax.set_title(title if title is not None else f"Dispatch on '{bus.name}'")
     return _legend(ax, ncol=3)
 
 
 def plot_storage(
-    results: Mapping[str, Any],
+    storages: Mapping[str, StorageResult],
     *,
     ax: Axes | None = None,
     window: Any = None,
-    index: pd.DatetimeIndex | None = None,
     title: str | None = None,
 ) -> Axes:
-    """The content (kWh) of every storage in the system.
-
-    solph reports the content on time points, one more than there are steps, and without a time index, so the last
-    value is dropped and `index`, or the index found in the results, is attached.
-    """
+    """The content (kWh) of each storage, by name, at the bounds of the steps."""
+    if not storages:
+        raise ResultsError("No storage to plot")
     ax = _ax(ax)
-    index = index if index is not None else _time_index(results)
     cycle = itertools.cycle(FALLBACK_COLORS)
-    stored = {name: res["storage_content"] for name, res in results.items() if "storage_content" in res}
-    if not stored:
-        raise ResultsError("No component in the results has a storage content")
-    for name, content in stored.items():
-        indexed = content if index is None else pd.Series(content.to_numpy()[: len(index)], index=index)
-        shown = _window(indexed, window)
+    for name, storage in storages.items():
+        shown = _window(storage.content_kwh, window)
         ax.plot(shown.index, shown.to_numpy(), lw=1.3, color=_color(name, cycle), label=name)
     ax.set_ylabel("storage content [kWh]")
     ax.set_title(title if title is not None else "Storage")
@@ -220,32 +201,27 @@ def _draw_price(ax: Axes, net: pd.Series, price: pd.Series) -> None:
 
 
 def plot_grid_exchange(  # noqa: PLR0913 - keyword-only display options of a matplotlib-style plot
-    results: Mapping[str, Any],
-    price: Any = None,
+    exchange_kw: Series,
+    price: Series | None = None,
     *,
     ax: Axes | None = None,
     window: Any = None,
-    name: str = "grid",
-    bus: str = "elec",
     price_quantile: float = 0.75,
     show_price: bool = True,
     title: str | None = None,
 ) -> Axes:
-    """The net exchange at the grid connection in kW, import positive, with the tariff behind it.
+    """The net exchange at the grid connection in kW, import positive, with the tariff (EUR/kWh) behind it.
 
-    Steps at or above `price_quantile` of `price` (EUR/kWh) are shaded, which makes a load shift visible at a glance;
+    Steps at or above `price_quantile` of `price` are shaded, which makes a load shift visible at a glance;
     `show_price` draws the tariff on a secondary axis.
     """
     ax = _ax(ax)
-    full = net_grid_exchange(results, name=name, bus=bus)
-    net = _window(full, window)
+    net = _window(exchange_kw, window)
     tariff = None
     if price is not None:
-        # The tariff is aligned to the full horizon before either is narrowed, so a window cannot shift one against
-        # the other.
-        full_price = pd.Series(np.asarray(price, dtype=float)[: len(full)], index=full.index)
-        threshold = float(full_price.quantile(price_quantile))
-        tariff = _window(full_price, window)
+        # The quantile is taken over the full horizon before either is narrowed.
+        threshold = float(price.quantile(price_quantile))
+        tariff = _window(price, window)
         _shade_expensive(ax, net, (tariff >= threshold).to_numpy(), threshold)
     ax.step(net.index, net.to_numpy(), where="post", color=COLORS["grid"], lw=1.2, label="net exchange")
     ax.axhline(0, color="black", lw=0.6)
@@ -257,25 +233,23 @@ def plot_grid_exchange(  # noqa: PLR0913 - keyword-only display options of a mat
     return ax
 
 
-def plot_price_response(  # noqa: PLR0913 - keyword-only display options of a matplotlib-style plot
-    results: Mapping[str, Any],
-    price: Any,
+def plot_price_response(
+    exchange_kw: Series,
+    price: Series,
     *,
     ax: Axes | None = None,
     bins: int = 5,
-    name: str = "grid",
-    bus: str = "elec",
     title: str | None = None,
 ) -> Axes:
-    """The mean import power (kW) per price bin: did the tariff move the load?
+    """The mean import power (kW) per price bin (EUR/kWh): did the tariff move the load?
 
     Mean power rather than energy, because bins hold different numbers of steps: a flat chart means the tariff
     changed nothing, a downward slope that the building buys when it is cheap. The step count per bin is annotated,
     so a bin resting on few steps is not over-read.
     """
     ax = _ax(ax)
-    imported = np.clip(net_grid_exchange(results, name=name, bus=bus).to_numpy(), 0, None)
-    prices = np.asarray(price, dtype=float)[: len(imported)]
+    imported = np.clip(exchange_kw.to_numpy(dtype=np.float64), 0, None)
+    prices = price.to_numpy(dtype=np.float64)
     edges = np.linspace(prices.min(), prices.max(), bins + 1)
     # The top edge is inclusive, or the most expensive step drops out.
     which = np.clip(np.digitize(prices, edges) - 1, 0, bins - 1)

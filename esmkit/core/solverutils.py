@@ -13,7 +13,7 @@ from pyomo.contrib import appsi
 from pyomo.contrib.appsi.base import TerminationCondition as AppsiTermination
 from pyomo.opt import TerminationCondition
 
-from .errors import SolveAttempt, SolveError, SpecError, TimeLimitError
+from .errors import InputError, SolveAttempt, SolveError, TimeLimitError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class SolveReport:
 def solver_options(solver: str, given: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The options for `solver`: the given ones, completed by the solver's defaults."""
     if solver not in DEFAULT_OPTIONS:
-        raise SpecError(f"Solver '{solver}' is unknown; use one of {', '.join(DEFAULT_OPTIONS)}")
+        raise InputError(f"Solver '{solver}' is unknown; use one of {', '.join(DEFAULT_OPTIONS)}")
     return {**DEFAULT_OPTIONS[solver], **(given or {})}
 
 
@@ -178,12 +178,12 @@ def solve_model(
     """Solve a pyomo model with the given or the detected solver in at most `time_limit_s` (s; None: no limit);
     SolveError unless it ends optimal, TimeLimitError where it reaches the limit first."""
     if time_limit_s is not None and not (math.isfinite(time_limit_s) and time_limit_s > 0):
-        raise SpecError(f"The time limit must be a positive number of seconds, got {time_limit_s}")
+        raise InputError(f"The time limit must be a positive number of seconds, got {time_limit_s}")
     solver = solver or detect_solver()
     # glpk is a MILP solver, but it does not survive these models: it is refused up front rather than allowed to
     # return a wrong or infeasible answer.
     if solver == "glpk":
-        raise SpecError("Solver 'glpk' fails on badly conditioned energy system models such as the 5R1C thermal zone")
+        raise InputError("Solver 'glpk' fails on badly conditioned energy system models such as the 5R1C thermal model")
     if solver == "highs":
         return solve_highs(model, tee=tee, options=options, time_limit_s=time_limit_s)
     given = solver_options(solver, options or UNGIVEN_OPTIONS)

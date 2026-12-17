@@ -1,0 +1,13 @@
+{
+  "mass_surface_kw_per_k": 3.9414375,
+  "surface_air_kw_per_k": 2.6897062500000004,
+  "heat_capacity_kwh_per_k": 8.421875,
+  "wall_kw_per_k": 0.17755,
+  "roof_kw_per_k": 0.091565,
+  "floor_kw_per_k": 0.06712307692307692,
+  "window_kw_per_k": 0.095788,
+  "door_kw_per_k": 0.006,
+  "ventilation_kw_per_k": 0.08714475000000002,
+  "max_load_kw": 20.16959787444231,
+  "design_capacity_kw": 20.169597874442307
+}

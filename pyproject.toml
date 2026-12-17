@@ -1,6 +1,6 @@
 [project]
 name = "esmkit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Energy System Model Kit - a component kit for oemof-solph energy systems"
 readme = "README.md"
 license = "MIT"
@@ -12,7 +12,8 @@ keywords = [
     "energy system",
     "optimization",
     "oemof",
-    "thermal zone",
+    "building",
+    "thermal model",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -85,7 +86,7 @@ max-returns = 4
 [tool.ruff.lint.per-file-ignores]
 "test/**" = ["D", "PLR2004"]
 # Norm symbols of DIN EN ISO 13790 and Schuetz et al. 2017 (K2).
-"esmkit/components/zone5r1c.py" = ["N802", "N803", "N806", "N815"]
+"esmkit/thermal/block.py" = ["N802", "N803", "N806", "N815"]
 
 [tool.mypy]
 python_version = "3.12"

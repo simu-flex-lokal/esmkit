@@ -68,14 +68,25 @@ def scan() -> dict[str, set[str]]:
 IMPORTS = scan()
 
 
-def core_violations(imports: Mapping[str, set[str]]) -> list[str]:
-    """Imports of esmkit.core that reach the components or the package root, which imports the components."""
+#: Each layer and the layers of esmkit above it, which it may not import: core knows no component, the components
+#: no thermal model, the thermal model no building. The package root imports every layer.
+LAYERS = {
+    "esmkit.core": ("esmkit.components", "esmkit.thermal", "esmkit.building", "esmkit.technologies"),
+    "esmkit.components": ("esmkit.thermal", "esmkit.building", "esmkit.technologies"),
+    "esmkit.thermal": ("esmkit.building", "esmkit.technologies"),
+    "esmkit.technologies": ("esmkit.building", "esmkit.thermal"),
+}
+
+
+def layer_violations(imports: Mapping[str, set[str]]) -> list[str]:
+    """Imports of a layer that reach a layer above it, the plots or the package root."""
     return [
         f"{module} imports {name}"
+        for layer, above in LAYERS.items()
         for module, names in sorted(imports.items())
-        if within(module, "esmkit.core")
+        if within(module, layer)
         for name in sorted(names)
-        if within(name, "esmkit.components") or within(name, "esmkit.plotting") or name == "esmkit"
+        if within_any(name, (*above, "esmkit.plotting")) or name == "esmkit"
     ]
 
 
@@ -87,8 +98,8 @@ def misplaced_imports(imports: Mapping[str, set[str]], package: str, only_in: tu
     ]
 
 
-def test_core_never_imports_a_component():
-    assert core_violations(IMPORTS) == []
+def test_no_layer_imports_a_layer_above_it():
+    assert layer_violations(IMPORTS) == []
 
 
 @pytest.mark.parametrize(("package", "only_in"), sorted(ONLY_IN.items()))
@@ -102,29 +113,32 @@ def test_components_use_no_solver():
 
 
 def test_the_scan_finds_the_package():
-    assert {"esmkit", "esmkit.core.spec", "esmkit.components.zone5r1c"} <= set(IMPORTS)
+    assert {"esmkit", "esmkit.core.system", "esmkit.thermal.block", "esmkit.building"} <= set(IMPORTS)
 
 
 def test_relative_imports_are_resolved():
     imports = imported_modules(
-        "from ..core import registry\nfrom .zone5r1c import X", "esmkit.components.stock", is_package=False
+        "from ..core import series\nfrom .results import X", "esmkit.components.stock", is_package=False
     )
-    assert {"esmkit.core.registry", "esmkit.components.zone5r1c"} <= imports
-    assert "esmkit.core.spec" in imported_modules("from .spec import SystemSpec", "esmkit.core", is_package=True)
+    assert {"esmkit.core.series", "esmkit.components.results"} <= imports
+    assert "esmkit.core.system" in imported_modules("from .system import System", "esmkit.core", is_package=True)
 
 
 def test_the_rules_catch_violations():
     imports = {
-        "esmkit.core.spec": {"esmkit.components.stock"},
+        "esmkit.core.system": {"esmkit.components.stock"},
         "esmkit.core.x": {"esmkit"},
         "esmkit.core.y": {"esmkitx"},
+        "esmkit.thermal.load": {"esmkit.building"},
+        "esmkit.building": {"esmkit.thermal.load"},
     }
-    assert core_violations(imports) == [
-        "esmkit.core.spec imports esmkit.components.stock",
+    assert layer_violations(imports) == [
+        "esmkit.core.system imports esmkit.components.stock",
         "esmkit.core.x imports esmkit",
+        "esmkit.thermal.load imports esmkit.building",
     ]
-    assert misplaced_imports({"esmkit.core.spec": {"matplotlib.pyplot"}}, "matplotlib", ("esmkit.plotting",)) == [
-        "esmkit.core.spec imports matplotlib"
+    assert misplaced_imports({"esmkit.core.system": {"matplotlib.pyplot"}}, "matplotlib", ("esmkit.plotting",)) == [
+        "esmkit.core.system imports matplotlib"
     ]
 
 

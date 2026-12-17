@@ -1,27 +1,40 @@
-"""The component layer: the stock solph components and the 5R1C thermal zone.
+"""The components with buses, for a topology of one's own, and what a component of one's own derives from.
 
-Importing this package registers every component factory, so a spec can name them by type.
+`esmkit.Building` wires these for one building; here they are wired by hand:
+
+    elec = Bus("elec", carrier="electricity")
+    system = esmkit.System(index, (Grid("grid", bus=elec, import_price_eur_per_kwh=price), Demand(...), ...))
 """
 
-from . import stock, zone5r1c
-from .zone5r1c import (
-    HeatingLimit,
-    ThermalZone5R1C,
-    ThermalZone5R1CBlock,
-    ZoneParameters,
-    ZoneSeries,
-    heating_period,
-    released_floor,
-)
+from ..core.base import EsmBlock, EsmComponent, assert_constraint_groups
+from ..core.component import BuildContext, Built, Bus, Component
+from ..core.solved import Solved
+from .results import DemandResult, GridResult, HeatPumpResult, MeterResult, PvResult, SourceResult, StorageResult
+from .stock import DEFAULT_STORAGE_EFFICIENCY, Battery, Demand, Grid, HeatPump, Meter, Pv, Source, ThermalStorage
 
 __all__ = [
-    "HeatingLimit",
-    "ThermalZone5R1C",
-    "ThermalZone5R1CBlock",
-    "ZoneParameters",
-    "ZoneSeries",
-    "heating_period",
-    "released_floor",
-    "stock",
-    "zone5r1c",
+    "DEFAULT_STORAGE_EFFICIENCY",
+    "Battery",
+    "BuildContext",
+    "Built",
+    "Bus",
+    "Component",
+    "Demand",
+    "DemandResult",
+    "EsmBlock",
+    "EsmComponent",
+    "Grid",
+    "GridResult",
+    "HeatPump",
+    "HeatPumpResult",
+    "Meter",
+    "MeterResult",
+    "Pv",
+    "PvResult",
+    "Solved",
+    "Source",
+    "SourceResult",
+    "StorageResult",
+    "ThermalStorage",
+    "assert_constraint_groups",
 ]

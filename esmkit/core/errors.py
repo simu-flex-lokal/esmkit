@@ -9,12 +9,12 @@ class EsmkitError(Exception):
     """Base of every error esmkit raises."""
 
 
-class SpecError(EsmkitError, ValueError):
-    """A spec, a component parameter or an input series that cannot be built into a model."""
+class InputError(EsmkitError, ValueError):
+    """A system, a component, a parameter or a series that cannot be built into a model."""
 
 
 class ComponentError(EsmkitError):
-    """A component type that is defined wrongly: registered twice, or with a block solph would ignore."""
+    """A component that is defined wrongly: its block lacks the flag that makes solph collect its constraints."""
 
 
 @dataclass(frozen=True)
@@ -38,4 +38,4 @@ class TimeLimitError(SolveError):
 
 
 class ResultsError(EsmkitError, LookupError):
-    """A series asked of a results dict that the results do not hold."""
+    """A result asked of a solution that does not hold it."""

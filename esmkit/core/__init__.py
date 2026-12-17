@@ -1,1 +1,1 @@
-"""The framework-independent core of the kit; it never imports `esmkit.components`, which register themselves."""
+"""The core of the kit: components, systems, solving and solutions; it never imports the components built on it."""

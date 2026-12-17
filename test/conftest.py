@@ -1,28 +1,39 @@
-"""A reference zone with plain inputs, and the small spec the zone tests build on."""
+"""A reference thermal model on winter days, and the small system the thermal tests build on."""
+
+import dataclasses
 
 import numpy as np
 import pandas as pd
 
-from esmkit import SystemSpec
+from esmkit import Solution, System, solve
+from esmkit.components import Bus, Source
+from esmkit.thermal import ComfortBand, Cooling, ThermalGains, ThermalLoad, ThermalModel5R1C, ThermalParameters
 
 HEAT_COST = 0.08
 COOL_COST = 0.02
-ZONE_SERIES = ("T_e", "gain_mass", "gain_surface", "comfort_lb", "comfort_ub")
 
-#: The scalars of a single-family house: conductances in kW/K, C_m in kWh/K, max_load in kW.
-ZONE_PARAMS = {
-    "H_ms": 3.94,
-    "H_is": 2.69,
-    "H_door": 0.006,
-    "C_m": 8.42,
-    "H": {"Walls": 0.178, "Roof": 0.092, "Floor": 0.067, "Windows": 0.096, "Ventilation": 0.087},
-    "max_load": 20.0,
-    "design_capacity": 20.0,
-}
+#: The scalars of a single-family house: conductances in kW/K, the heat capacity in kWh/K, the maximal load in kW.
+PARAMETERS = ThermalParameters(
+    mass_surface_kw_per_k=3.94,
+    surface_air_kw_per_k=2.69,
+    heat_capacity_kwh_per_k=8.42,
+    wall_kw_per_k=0.178,
+    roof_kw_per_k=0.092,
+    floor_kw_per_k=0.067,
+    window_kw_per_k=0.096,
+    ventilation_kw_per_k=0.087,
+    door_kw_per_k=0.006,
+    max_load_kw=20.0,
+    design_capacity_kw=20.0,
+)
 
 
 def hours(n, start="2026-01-05"):
     return pd.date_range(start, periods=n, freq="h", tz="UTC")
+
+
+def on(index, values):
+    return pd.Series(np.asarray(values, dtype=float), index=index)
 
 
 def daylight(index):
@@ -30,27 +41,36 @@ def daylight(index):
     return np.clip(np.sin(np.pi * (index.hour.to_numpy() - 7) / 10), 0, None)
 
 
-def zone_inputs(n=168, start="2026-01-05", mean_c=0.0, comfort=(20.0, 26.0)):
-    """Winter days: T_e swings 4 K around `mean_c`, the sun warms mass and surface, the band is `comfort`."""
+#: The band of the reference model, °C.
+WINTER_BAND = ComfortBand(20.0, 26.0)
+
+
+def thermal_model(n=168, start="2026-01-05", mean_c=0.0, comfort=WINTER_BAND, **changes):
+    """Winter days: the outdoor temperature swings 4 K around `mean_c`, the sun warms mass and surface, the band is
+    `comfort`, cooling costs COOL_COST. Returns the model and its index."""
     index = hours(n, start)
     sun = daylight(index)
-    inputs = {
-        "T_e": mean_c + 4.0 * np.sin(2 * np.pi * (index.hour.to_numpy() - 9) / 24),
-        "gain_mass": 0.2 + 0.8 * sun,
-        "gain_surface": 0.3 + 0.5 * sun,
-        "comfort_lb": np.full(n, comfort[0]),
-        "comfort_ub": np.full(n, comfort[1]),
-    }
-    return dict(ZONE_PARAMS), inputs, index
+    model = ThermalModel5R1C(
+        parameters=PARAMETERS,
+        outdoor_temperature_c=on(index, mean_c + 4.0 * np.sin(2 * np.pi * (index.hour.to_numpy() - 9) / 24)),
+        gains=ThermalGains(mass_kw=on(index, 0.2 + 0.8 * sun), surface_kw=on(index, 0.3 + 0.5 * sun)),
+        comfort=comfort,
+        cooling=Cooling(price_eur_per_kwh=COOL_COST),
+    )
+    return dataclasses.replace(model, **changes), index
 
 
-def zone_spec(params, heat_cost=HEAT_COST, cool_cost=COOL_COST, **zone_kwargs):
-    """One zone between a priced heat and a priced cool supply, so the objective is pure energy cost."""
-    spec = SystemSpec()
-    spec.add_bus("heat", carrier="heat")
-    spec.add_bus("cool", carrier="cool")
-    spec.add_component("heat_supply", "source", bus="heat", price=heat_cost)
-    spec.add_component("cool_supply", "source", bus="cool", price=cool_cost)
-    zone = {"heat_bus": "heat", "cool_bus": "cool"} | {key: "@" + key for key in ZONE_SERIES} | params | zone_kwargs
-    spec.add_component("thermalzone", "zone5r1c", **zone)
-    return spec
+def thermal_system(model, index, heat_price=HEAT_COST):
+    """The model on a heat bus fed by a priced heat supply, so the objective is pure energy cost. Returns the system,
+    the supply and the load."""
+    heat = Bus("heat", carrier="heat")
+    supply = Source("heat_supply", bus=heat, price_eur_per_kwh=heat_price)
+    load = ThermalLoad("thermal_model", heat_bus=heat, model=model)
+    return System(index, (supply, load)), supply, load
+
+
+def solved(model, index, heat_price=HEAT_COST) -> tuple[Solution, object]:
+    """The solution of the model's system and the model's result."""
+    system, _, load = thermal_system(model, index, heat_price)
+    solution = solve(system)
+    return solution, solution[load]

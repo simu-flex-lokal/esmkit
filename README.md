@@ -1,16 +1,15 @@
 # esmkit — Energy System Model Kit
 
-`esmkit` is a small component kit for building [oemof-solph](https://oemof-solph.readthedocs.io)
-energy system optimisation models. You describe a system as a `SystemSpec` — buses, components
-and their scalar parameters, with every time-varying parameter stored as a `"@key"` reference
-instead of the data itself. That keeps a spec JSON-serialisable and exchangeable: topology and
-sizing travel as one small document, the time series travel separately. `build_system(spec,
-inputs, timeindex)` turns it into a solph `EnergySystem`, `solve()` runs it, and `node_results()`
-reads the flows back as pandas objects. The kit ships the stock components you need for a
-building or district model (grid, PV, storage, heat pump, meter, demand) plus one genuinely
-custom solph component: `ThermalZone5R1C`, a 5R1C thermal zone with free temperature states, so
-a building's comfort band and thermal mass become a dispatchable flexibility resource inside the
-same optimisation as storage and prices.
+`esmkit` builds and solves [oemof-solph](https://oemof-solph.readthedocs.io) energy system optimisation models from
+typed Python objects. A system is a UTC time index and a list of components; each component is a frozen dataclass
+that carries its parameters, its series (pandas Series on the system's index) and its buses. `solve(system)` builds
+the solph model, solves it and returns a `Solution`, which gives each component's typed result: `solution[pv]` is a
+`PvResult`, `solution[building]` a `BuildingResult`.
+
+`esmkit.Building` is one building with its technologies, PV, balcony PV, battery, heat pump with backup heater,
+thermal storage, hot water and space heat, wired on buses it lays out itself. The space heat is a fixed demand or the
+5R1C thermal model of `esmkit.thermal`, whose three temperatures float within a comfort band, so the building's
+thermal mass is a dispatchable flexibility in the same optimisation as storage and prices.
 
 ## Install
 
@@ -26,25 +25,26 @@ Requires Python >= 3.12.
 ```python
 import numpy as np
 import pandas as pd
-from esmkit import SystemSpec, build_system, node_results, objective_value, solve
 
-index = pd.date_range("2010-01-01", periods=24, freq="h")
-sun = np.clip(np.sin((index.hour - 6) / 12 * np.pi), 0, None)
+import esmkit as ek
 
-spec = SystemSpec()
-spec.add_bus("elec", carrier="electricity")
-spec.add_component("grid", "grid", bus="elec", import_price=0.35, export_price=0.08)
-spec.add_component("pv", "pv", bus="elec", specific_yield="@sun", capacity=3.0)
-spec.add_component("demand", "demand", bus="elec", profile=2.0)
+index = pd.date_range("2026-06-01", periods=24, freq="h", tz="UTC")
+sun = pd.Series(np.clip(np.sin((index.hour - 6) / 12 * np.pi), 0, None), index=index)
 
-es, nodes = build_system(spec, {"sun": sun}, index)
-model, _ = solve(es)
-results = node_results(model, nodes, index=index)
+house = ek.Building(
+    "house",
+    import_price_eur_per_kwh=0.35,
+    export_price_eur_per_kwh=0.08,
+    electricity_demand_kw=2.0,
+    pv=ek.Pv(capacity_kwp=3.0, yield_kw_per_kwp=sun),
+)
+solution = ek.solve(ek.System(index, [house]))
+result = solution[house]
 
-print("pv generation:", round(results["pv"]["out_elec"].sum(), 2), "kWh")
-print("grid import:  ", round(results["grid"]["out_elec"].sum(), 2), "kWh")
-print("grid export:  ", round(results["grid"]["in_elec"].sum(), 2), "kWh")
-print("cost:         ", round(objective_value(model), 2), "EUR")
+print("pv generation:", round(result.pv.power_kw.sum(), 2), "kWh")
+print("grid import:  ", round(result.grid.import_kw.sum(), 2), "kWh")
+print("grid export:  ", round(result.grid.export_kw.sum(), 2), "kWh")
+print("cost:         ", round(solution.objective_eur, 2), "EUR")
 ```
 
 ```
@@ -54,118 +54,168 @@ grid export:   4.23 kWh
 cost:          9.97 EUR
 ```
 
-## Built-in components
+## The package
 
-Parameters without a default are required, and a parameter a component does not know is refused
-(`SpecError`), so a misspelt key cannot go unnoticed. Any numeric parameter may be given as a
-`"@key"` reference if it varies over time.
-
-| type | parameters |
+| import | what |
 | --- | --- |
-| `demand` | `bus`, `profile` (the fixed load) |
-| `source` | `bus`, `price` = `0.0`, `capacity` = unlimited |
-| `grid` | `bus`, `import_price` = `0.0`, `export_price` = none (no export sink is created), `max_import` = unlimited, `max_export` = unlimited |
-| `meter` | `bus_up`, `bus_down`, `price` = `0.0`, `efficiency` = `1.0`, `max_power` = unlimited |
-| `pv` | `bus`, `specific_yield` (per unit of capacity), `curtailable` = `True`, plus capacity or investment keys |
-| `heat_pump` | `bus_in`, `bus_out`, `cop` (steps with `cop <= 0` are unavailable), plus capacity or investment keys |
-| `battery` | `bus_in`, `bus_out`, `self_discharge_per_h` = `0.0`, `fixed_losses_absolute` = `0.0`, `charge_efficiency` = `0.95`, `discharge_efficiency` = `0.95`, `soc_min` = `0.0`, `soc_max` = `1.0`, `charge_power_limit` / `discharge_power_limit` = unlimited, `charge_price` = `0.0` (EUR/kWh charged), `balanced` = `True`, `initial_soc` = none (setting it makes the storage unbalanced), plus capacity or investment keys |
-| `thermal_storage` | as `battery`, plus `standby_loss_kW` = `0.0` (another name for `fixed_losses_absolute`; give one of the two) |
-| `zone5r1c` | `heat_bus`, `cool_bus` = none (cooling is then fictitious and free), series `T_e`, `gain_mass`, `gain_surface`, `comfort_lb` and `comfort_ub` (each a scalar or a series), `heating_limit_c` = none and `heating_window_h` = `24` (see below), scalars `H_ms`, `H_is`, `H_door`, `C_m`, `H` (a dict over `Walls`, `Roof`, `Floor`, `Windows`, `Ventilation`), `max_load`, `max_load_violation_penalty` = `100.0`, `initial_T_m` = none (the state is then cyclic), `design_capacity` = `max_load`, `can_cool` = `True`, `comfort_ub_penalty` = none (the ceiling is then hard), series `gain_air` = none (the air node then reuses `gain_surface`), series `comfort_setpoint` and `comfort_window` = none, given together (the air temperature must then meet the setpoint on average over each window id; NaN steps do not count) |
+| `esmkit` | `Building` and its technologies `Pv`, `Battery`, `HeatPump`, `ThermalStorage`; `System`, `solve`, `Solution`; `Investment`; the errors |
+| `esmkit.thermal` | the 5R1C thermal model: `ThermalModel5R1C`, `ThermalParameters`, `ThermalGains`, `ComfortBand`, `ComfortSeries`, `ComfortMean`, `HeatingLimit`, `Cooling`, `NoCooling`, `ThermalResult`; `ThermalLoad` puts a model on a heat bus, `heat_demand` solves it alone |
+| `esmkit.components` | the free components with buses: `Bus`, `Grid`, `Source`, `Demand`, `Meter`, `Pv`, `HeatPump`, `Battery`, `ThermalStorage`, their results, and the base `Component` for components of one's own |
+| `esmkit.plotting` | plots of a solution (extra `plots`) |
 
-## The comfort band of the zone
+Every parameter carries its unit in its name (`_kw`, `_kwh`, `_kwp`, `_eur_per_kwh`, `_c`, `_ratio`, `_share`, …). A
+parameter typed `Profile` is a float for every step or a Series on the system's index.
 
-`comfort_lb` and `comfort_ub` bound the indoor air temperature. Given as scalars they set a constant
-band, or a setpoint where both are equal. `heating_limit_c` then releases the floor wherever the
-centred running mean of `T_e` over `heating_window_h` hours reaches the heating limit temperature
-(Heizgrenztemperatur): outside the heating period the zone is not obliged to heat, and cost
-minimisation switches the heating off. A caller with a control of its own, for example
-presence-dependent bounds, passes both bounds as series instead; they are used unchanged, and
-`heating_limit_c` is refused with them. `heating_period` and `released_floor` are the same rule as
-functions, for a caller who builds its own series.
+## The building
 
-## Input references
+`Building` takes a name, the import price and everything the building has:
 
-A string parameter starting with `@` is a reference into the `inputs` mapping passed to
-`build_system`; anything else must be a scalar or an array of exactly `len(timeindex)` values.
-`required_inputs(spec)` returns the sorted keys a spec needs — that is the data contract between
-a spec and whoever supplies its time series. `check_inputs(spec, inputs, n_steps)` verifies the
-mapping and names what is missing or wrongly sized; `build_system` calls it before building
-anything.
+```python
+house = ek.Building(
+    "house",
+    import_price_eur_per_kwh=tariff,  # float or Series, EUR/kWh
+    export_price_eur_per_kwh=0.08,
+    electricity_demand_kw=household_kw,
+    pv=ek.Pv(capacity_kwp=6.0, yield_kw_per_kwp=rooftop_yield),
+    balcony_pv=(ek.Pv(capacity_kwp=0.8, yield_kw_per_kwp=balcony_yield),),
+    battery=ek.Battery(capacity_kwh=6.0, power_kw=3.0, is_pv_only=True),
+    heat_pump=ek.HeatPump(capacity_kw=9.0, cop_ratio=cop, backup_heater_kw=7.9),
+    thermal_storage=ek.ThermalStorage(capacity_kwh=3.5, standby_loss_kw=0.07, efficiency_ratio=0.99),
+    hot_water_kw=hot_water_kw,
+    space_heat=thermal_model,  # a ThermalModel5R1C, or a fixed demand in kW
+)
+```
+
+It wires them as follows. The electricity bus carries the grid connection, the household demand, the balcony PV and
+the PV. A battery with `is_pv_only` charges from the PV only: the PV then feeds a PV bus of its own, which passes it
+on to the electricity bus through a lossless meter and charges the battery; the balcony PV stays on the electricity
+bus. With a heat pump, one heat bus serves the space heat and the hot water, with the backup heater (one kWh of heat
+per kWh of electricity, up to `backup_heater_kw`) and the thermal storage. Hot water, space heat and a thermal storage
+need the heat pump, and a battery that charges from the PV only needs PV; the system refuses a building that breaks
+either rule. Every node carries the building's name (`house.grid.import`, `house.heat_pump`, …), so many buildings
+share one system without a clash. `BuildingResult` holds the result of each part and `grid_exchange_kw`, the net
+exchange at the grid connection, import positive.
+
+## The thermal model
+
+```python
+from esmkit import thermal
+
+model = thermal.ThermalModel5R1C(
+    parameters=thermal.ThermalParameters(
+        mass_surface_kw_per_k=3.94,
+        surface_air_kw_per_k=2.69,
+        heat_capacity_kwh_per_k=8.42,
+        wall_kw_per_k=0.178,
+        roof_kw_per_k=0.092,
+        floor_kw_per_k=0.067,
+        window_kw_per_k=0.096,
+        ventilation_kw_per_k=0.087,
+        max_load_kw=20.0,
+    ),
+    outdoor_temperature_c=outdoor_c,
+    gains=thermal.ThermalGains(mass_kw=mass_gain, surface_kw=surface_gain, air_kw=air_gain),
+    comfort=thermal.ComfortBand(21.0, 21.0, heating_limit=thermal.HeatingLimit(limit_c=17.0)),
+    cooling=thermal.NoCooling(penalty_eur_per_kh=1.0),
+)
+```
+
+The model is the building as one thermal zone of three nodes, air, inner surface and mass, per DIN EN ISO 13790,
+annex C, in the formulation of Schuetz et al. 2017. The heat it takes is bounded by `max_load_kw`; heat above it is a
+priced slack, reported as `max_load_violation_kw`.
+
+The comfort band bounds the air temperature. `ComfortBand(lower_c, upper_c)` sets a constant band, or a setpoint
+where both are equal. Its `heating_limit` releases the floor wherever the centred running mean of the outdoor
+temperature over `window_h` hours reaches the heating limit temperature (Heizgrenztemperatur): outside the heating
+period the building is not obliged to heat, and cost minimisation switches the heating off. A caller with a control
+of its own, for example presence-dependent bounds, passes `ComfortSeries(lower_c, upper_c)` instead; it is used
+unchanged. `heating_period` and `released_floor` are the same rule as functions. `ComfortMean(setpoint_c,
+window_id)` adds a setpoint the air temperature must meet on average over each window id.
+
+`Cooling(price_eur_per_kwh)` lets the model shed heat at that price (free by default) and keeps the ceiling hard;
+`NoCooling(penalty_eur_per_kh)` forbids cooling and prices each kelvin-hour above the ceiling, or keeps it hard
+without a penalty. The deliberate deviations from the source papers are in
+[docs/model-deviations.md](docs/model-deviations.md).
+
+`ThermalLoad(name, heat_bus=..., model=...)` puts a model on a heat bus of one's own. `heat_demand(model, index)`
+solves the model alone against a heat supply and returns its `ThermalResult`: the least heat that holds its band.
+
+## Free components
+
+For systems other than a building, the components of `esmkit.components` are wired on buses by hand:
+
+```python
+from esmkit.components import Battery, Bus, Demand, Grid, Pv
+
+elec = Bus("elec", carrier="electricity")
+grid = Grid("grid", bus=elec, import_price_eur_per_kwh=price, export_price_eur_per_kwh=0.08)
+pv = Pv("pv", bus=elec, yield_kw_per_kwp=sun, capacity_kwp=5.0)
+battery = Battery("battery", charge_bus=elec, discharge_bus=elec, capacity_kwh=10.0)
+solution = ek.solve(ek.System(index, [grid, pv, battery, Demand("demand", bus=elec, profile_kw=1.0)]))
+solution[battery].content_kwh  # at the bounds of the steps, one value more than the index
+```
+
+| component | parameters |
+| --- | --- |
+| `Demand` | `bus`, `profile_kw` (the fixed load) |
+| `Source` | `bus`, `price_eur_per_kwh` = 0, `capacity_kw` = unlimited |
+| `Grid` | `bus`, `import_price_eur_per_kwh` = 0, `export_price_eur_per_kwh` = none (no export), `max_import_kw`, `max_export_kw` = unlimited |
+| `Meter` | `upstream_bus`, `downstream_bus`, `price_eur_per_kwh` = 0, `efficiency_ratio` = 1, `max_power_kw` = unlimited |
+| `Pv` | `bus`, `yield_kw_per_kwp`, `capacity_kwp` (a size or an `Investment`), `is_curtailable` = True |
+| `HeatPump` | `electricity_bus`, `heat_bus`, `cop_ratio` (steps with a COP ≤ 0 are unavailable), `capacity_kw` = unlimited or an `Investment` |
+| `Battery`, `ThermalStorage` | `charge_bus`, `discharge_bus`, `capacity_kwh` (a size or an `Investment`), `charge_power_kw`, `discharge_power_kw` = unlimited, `charge_efficiency_ratio`, `discharge_efficiency_ratio` = 0.95, `self_discharge_share_per_h` = 0, `standby_loss_kw` = 0, `min_soc_share` = 0, `max_soc_share` = 1, `charge_price_eur_per_kwh` = 0, `initial_soc_share` = none, `is_balanced` = True |
+
+Bus names and component names share one namespace in solph, so a bus cannot be named like a component.
+`solution.bus_flows(bus)` gives every flow on a bus as a frame, positive into the bus.
 
 ## Investment
 
-Any component that takes a `capacity` accepts `capex_per_unit` + `lifetime` instead, which turns
-its size into a decision variable. Optional: `opex_fix_share` (fixed O&M as a share of capex),
-`min_capacity`, `max_capacity` and `wacc` (default `0.0`). The annualised cost is scaled to the
-modelled horizon, so a one-week run is not charged a full year of capex. See
-`esmkit/core/registry.py`; the sized result comes back as `results[name]["capacity"]`.
+A size typed `Capacity` takes an `Investment(capex_eur_per_unit, lifetime_a, wacc_ratio=0, opex_fix_share=0,
+min_capacity=0, max_capacity=None)` instead of a number, which turns it into a decision variable. The annualised cost
+is scaled to the modelled horizon, so a one-week run is not charged a full year of capex. The result reports the size
+chosen.
 
-## Adding your own component
+## Validation
 
-Register a factory from anywhere — the library never needs to be touched:
+`System` checks everything when it is created and raises one `InputError` that names every problem: an index that is
+not an evenly spaced UTC index of at least two steps, two components of one name, a bus with two carriers, a series
+off the index or not finite, a value out of range, a building wired wrongly.
 
-```python
-from esmkit import factory
+## A component of one's own
 
-
-@factory("chp", ("bus_fuel", "bus_elec", "capacity", "electrical_efficiency"))
-def _chp(params):
-    fuel, elec = params.bus("bus_fuel"), params.bus("bus_elec")
-    ...  # return a list of solph nodes
-```
-
-A factory names the parameters it accepts and reads them through `ComponentParams`: `bus`,
-`profile` (scalar or series, `"@key"` resolved), `series` (a scalar repeated over every step),
-`get` and `capacity` (a fixed size or a solph `Investment`).
-
-`examples/district_chp.py` is a complete worked example. If your component carries its own pyomo
-constraints, derive the block from `esmkit.EsmBlock` (or set `CONSTRAINT_GROUP = True` on it) —
-solph silently drops a block without that flag, so the model still solves but your component
-constrains nothing. `build_system` raises rather than let that happen.
+Derive a frozen dataclass from `esmkit.components.Component[R]`: it names its buses as fields of type `Bus`, builds
+its solph nodes in `build(context)` (`context.bus(bus)` gives the solph bus) and reads its result of type `R` in
+`result(solved, built)`. It then takes part in a system like any stock component. `examples/district_chp.py` is a
+complete worked example. If the component carries its own pyomo constraints, derive the block from `esmkit.components.EsmBlock`
+(or set `CONSTRAINT_GROUP = True` on it): solph silently drops a block without that flag, so the model still solves
+but the component constrains nothing. `solve` raises rather than let that happen.
 
 ## Solvers
 
-`detect_solver()` honours the `SOLVER` environment variable first, then tries `gurobi`, `cplex`,
-`scip`, `cbc`, `highs` in that order — commercial solvers first, HiGHS last as the free fallback.
-Install one with the `[highs]` or `[gurobi]` extra, or bring your own (`apt install coinor-cbc`).
-HiGHS is driven through `pyomo.contrib.appsi` on one thread, as the other solvers run without given
-options, and retries with progressively more conservative interior point settings if a run does not
-terminate optimally. The retries stop at a run that proves the model infeasible or unbounded.
-Every solver's termination condition is checked: `solve` returns the model and a `SolveReport`
-(solver, termination condition, options), and raises `SolveError`, a `RuntimeError`, when a solve
-ends without an optimal solution; its `attempts` list every run with its options and termination
-condition. `solve(..., time_limit_s=60)` bounds the whole solve, every HiGHS retry together, and
-raises `TimeLimitError`, a `SolveError`, when the limit is reached. `glpk` is explicitly refused: it
-is a MILP solver, but it fails on badly conditioned models such as the 5R1C zone. See
-`esmkit/core/solverutils.py`.
+`detect_solver()` honours the `SOLVER` environment variable first, then tries `gurobi`, `cplex`, `scip`, `cbc`,
+`highs` in that order — commercial solvers first, HiGHS last as the free fallback. Install one with the `[highs]` or
+`[gurobi]` extra, or bring your own (`apt install coinor-cbc`). HiGHS is driven through `pyomo.contrib.appsi` on one
+thread, as the other solvers run without given options, and retries with progressively more conservative interior
+point settings if a run does not terminate optimally. The retries stop at a run that proves the model infeasible or
+unbounded. Every solver's termination condition is checked: the solution carries a `SolveReport` (solver,
+termination condition, options), and `solve` raises `SolveError`, a `RuntimeError`, when a solve ends without an
+optimal solution; its `attempts` list every run with its options and termination condition. `solve(...,
+time_limit_s=60)` bounds the whole solve, every HiGHS retry together, and raises `TimeLimitError`, a `SolveError`,
+when the limit is reached. `glpk` is explicitly refused: it is a MILP solver, but it fails on badly conditioned
+models such as the 5R1C thermal model. See `esmkit/core/solverutils.py`.
 
 ## Errors
 
-Every error esmkit raises derives from `EsmkitError`: `SpecError` (also a `ValueError`) for a spec,
-a parameter or an input series that cannot be built, `SolveError` for a solve without an optimal
-solution and its `TimeLimitError` for one that reached its time limit, `ComponentError` for a component type defined wrongly, `ResultsError` for a series the
-results do not hold. Validation collects every problem before it raises.
-
-## Reading the results
-
-`node_results(model, nodes, index)` returns `{component: {series: values}}`. Two helpers turn
-that into the series people actually ask for, both pure pandas:
-
-```python
-from esmkit import bus_flows, net_grid_exchange
-
-flows = bus_flows(results, "elec")  # signed frame, positive = into the bus
-net = net_grid_exchange(results)  # one series [kW], import positive
-```
-
-`net_grid_exchange` is the series a grid powerflow computation consumes per building.
+Every error esmkit raises derives from `EsmkitError`: `InputError` (also a `ValueError`) for a system, a parameter or a
+series that cannot be built, `SolveError` for a solve without an optimal solution and its `TimeLimitError` for one
+that reached its time limit, `ComponentError` for a component defined wrongly, `ResultsError` for a result the solution
+does not hold. Validation collects every problem before it raises.
 
 ## Plotting
 
-`esmkit.plotting` draws a solved system: `plot_dispatch` (every flow on a bus, stacked),
-`plot_storage`, `plot_grid_exchange` (with the tariff behind it) and `plot_price_response`.
-Every function takes an optional `ax` and returns the axes it drew on; nothing calls
-`plt.show()`. It needs matplotlib, which the kit itself does not require:
+`esmkit.plotting` draws a solution: `plot_dispatch(solution, bus)` (every flow on a bus, stacked), `plot_storage`,
+`plot_grid_exchange` (with the tariff behind it) and `plot_price_response`. Every function takes an optional `ax` and
+returns the axes it drew on; nothing calls `plt.show()`. It needs matplotlib, which the kit itself does not require:
 
 ```bash
 pip install esmkit[plots]
@@ -176,16 +226,17 @@ from esmkit import plotting
 
 with plotting.use_style():
     fig, (a1, a2) = plt.subplots(2, 1, figsize=(11, 6), sharex=True)
-    plotting.plot_dispatch(results, "elec", ax=a1, window=("2010-01-04", "2010-01-11"))
-    plotting.plot_grid_exchange(results, price=tariff, ax=a2, window=("2010-01-04", "2010-01-11"))
+    plotting.plot_dispatch(solution, house.electricity_bus, ax=a1, window=("2010-01-04", "2010-01-11"))
+    plotting.plot_grid_exchange(result.grid_exchange_kw, tariff, ax=a2, window=("2010-01-04", "2010-01-11"))
 ```
 
 ## Documentation
 
-- [docs/01_grid_pv_battery.ipynb](docs/01_grid_pv_battery.ipynb) — grid, PV and a battery
-- [docs/02_zone_heatpump.ipynb](docs/02_zone_heatpump.ipynb) — the 5R1C zone on a heat pump
-- [docs/03_zone_heatpump_buffer_pv_battery.ipynb](docs/03_zone_heatpump_buffer_pv_battery.ipynb) — the full building
-- [docs/model-deviations.md](docs/model-deviations.md) — known, deliberate deviations of the zone from its source papers
+- [docs/01_grid_pv_battery.ipynb](docs/01_grid_pv_battery.ipynb) — grid, PV and a battery as free components
+- [docs/02_thermal_model_heat_pump.ipynb](docs/02_thermal_model_heat_pump.ipynb) — the 5R1C thermal model on a heat pump
+- [docs/03_building.ipynb](docs/03_building.ipynb) — a building with all its technologies
+- [docs/model-deviations.md](docs/model-deviations.md) — known, deliberate deviations of the thermal model from its
+  source papers
 
 ## Development
 
@@ -196,9 +247,9 @@ uv sync --group dev --extra highs
 uv run ruff check && uv run ruff format --check && uv run mypy esmkit && SOLVER=highs uv run pytest
 ```
 
-The tests check the zone against hand-computed references: the steady state of its network and its
-energy balance over a cyclic horizon. `docs/data/` holds the inputs of a TABULA reference building,
-captured from tsib, which the zone notebooks use.
+The tests check the thermal model against hand-computed references: the steady state of its network and its energy
+balance over a cyclic horizon. `docs/data/` holds the inputs of a TABULA reference building, captured from tsib, which
+the notebooks use.
 
 ## License
 
